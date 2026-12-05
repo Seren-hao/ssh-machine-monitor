@@ -11,6 +11,7 @@ from tkinter import messagebox, ttk
 
 import paramiko
 import storage
+import npu
 
 
 def fingerprint(key):
@@ -21,11 +22,26 @@ def fingerprint(key):
 class Monitor:
     def __init__(self, root):
         self.root = root
-        root.title("多机 SSH 连接监控 v0.2.0")
-        root.geometry("1100x500")
-        root.minsize(950, 420)
-        frame = ttk.Frame(root, padding=16)
+        root.title("Ascend 机器监控 v0.3.0")
+        root.geometry("1320x850")
+        root.minsize(1040, 720)
+        root.configure(bg="#edf2f8")
+        style = ttk.Style(root)
+        style.theme_use("clam")
+        style.configure(".", font=("Microsoft YaHei UI", 10))
+        style.configure("TFrame", background="#edf2f8")
+        style.configure("TLabel", background="#edf2f8", foreground="#263449")
+        style.configure("Title.TLabel", font=("Microsoft YaHei UI", 22, "bold"))
+        style.configure("Summary.TLabel", font=("Microsoft YaHei UI", 12), foreground="#176cba")
+        style.configure("Treeview", rowheight=31, background="white", fieldbackground="white", borderwidth=0)
+        style.configure("Treeview.Heading", padding=8, background="#dce7f3", foreground="#243d5b")
+        style.map("Treeview", background=[("selected", "#d8eaff")], foreground=[("selected", "#12355a")])
+        style.configure("TButton", padding=(12, 7))
+        frame = ttk.Frame(root, padding=20)
         frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="Ascend 机器监控", style="Title.TLabel").pack(anchor="w")
+        self.summary = ttk.Label(frame, text="添加机器，查看 NPU 和进程占用", style="Summary.TLabel")
+        self.summary.pack(anchor="w", pady=(4, 16))
         form = ttk.Frame(frame)
         form.pack(fill="x")
         self.fields = []
@@ -36,19 +52,42 @@ class Monitor:
             ttk.Label(form, text=label).grid(row=0, column=i, sticky="w")
             entry = ttk.Entry(form, width=width, show="*" if i == 3 else "")
             entry.insert(0, value)
-            entry.grid(row=1, column=i, padx=(0, 8))
+            entry.grid(row=1, column=i, padx=(0, 8), pady=(5, 0))
             self.fields.append(entry)
         ttk.Button(form, text="添加 / 更新并连接", command=self.add).grid(row=1, column=4)
-        cols = ("地址", "用户", "连接状态", "最近检测")
-        self.table = ttk.Treeview(frame, columns=cols, show="headings", selectmode="browse")
-        for col, width in zip(cols, [180, 85, 580, 100]):
-            self.table.heading(col, text=col)
-            self.table.column(col, width=width)
-        self.table.pack(fill="both", expand=True, pady=14)
-        ttk.Button(frame, text="编辑选中机器", command=self.edit).pack(side="right")
-        ttk.Button(frame, text="查看详细原因", command=self.details).pack(side="right")
-        ttk.Button(frame, text="移除选中机器", command=self.remove).pack(side="right")
-        ttk.Label(frame, text="每轮检测结束后 10 秒再次连接").pack(side="left")
+        toolbar = ttk.Frame(frame)
+        toolbar.pack(fill="x", pady=(14, 8))
+        for title, command in [("编辑机器", self.edit), ("移除机器", self.remove), ("查看连接原因", self.details)]:
+            ttk.Button(toolbar, text=title, command=command).pack(side="left", padx=(0, 8))
+        ttk.Label(toolbar, text="自动刷新 · 每轮结束后 10 秒").pack(side="right")
+        self.table = self.make_table(frame, ("地址", "用户", "连接状态", "最近检测"), (180, 80, 650, 110), 3)
+        self.table.bind("<<TreeviewSelect>>", self.render)
+        self.selection_title = ttk.Label(frame, text="选择机器查看资源", style="Summary.TLabel")
+        self.selection_title.pack(anchor="w", pady=(14, 6))
+        self.resource_status = ttk.Label(frame, text="", wraplength=1100)
+        self.resource_status.pack(anchor="w", pady=(0, 8))
+        tabs = ttk.Notebook(frame)
+        tabs.pack(fill="both", expand=True)
+        overview, raw_tab = ttk.Frame(tabs), ttk.Frame(tabs)
+        tabs.add(overview, text="  NPU 与进程  ")
+        tabs.add(raw_tab, text="  原始设备输出  ")
+        self.device_table = self.make_table(overview,
+            ("NPU", "型号", "状态", "健康", "利用率 %", "显存 MB", "温度 °C", "功耗 W"),
+            (65, 130, 175, 65, 85, 150, 80, 90), 4)
+        ttk.Label(overview, text="占用进程 · 选中进程可查看完整工作目录与可执行文件路径").pack(anchor="w", pady=(10, 5))
+        self.process_table = self.make_table(overview,
+            ("NPU", "PID", "进程名", "显存 MB", "工作目录"),
+            (65, 90, 170, 100, 480), 3)
+        self.process_table.bind("<<TreeviewSelect>>", self.show_process)
+        self.process_details = tk.Text(overview, height=3, wrap="word", font=("Microsoft YaHei UI", 10),
+                                       bg="#f5f8fc", fg="#263449", relief="flat", padx=10, pady=8)
+        self.process_details.pack(fill="x", pady=(8, 0))
+        self.process_details.configure(state="disabled")
+        self.raw_text = tk.Text(raw_tab, wrap="none", font=("Consolas", 10), bg="#142338", fg="#d8e8fa")
+        self.raw_text.pack(fill="both", expand=True)
+        scroll = ttk.Scrollbar(raw_tab, orient="horizontal", command=self.raw_text.xview)
+        scroll.pack(fill="x")
+        self.raw_text.configure(xscrollcommand=scroll.set, state="disabled")
         self.targets = {}
         self.events = queue.Queue()
         self.sequence = 0
@@ -59,6 +98,67 @@ class Monitor:
         except Exception as exc:
             messagebox.showerror("读取保存信息失败", f"无法恢复机器信息，请检查配置文件或 Windows 账户。\n{exc}")
         root.after(100, self.tick)
+
+    def make_table(self, parent, columns, widths, height):
+        container = ttk.Frame(parent)
+        container.pack(fill="x")
+        table = ttk.Treeview(container, columns=columns, show="headings", height=height, selectmode="browse")
+        for name, width in zip(columns, widths):
+            table.heading(name, text=name)
+            table.column(name, width=width, minwidth=45)
+        scroll = ttk.Scrollbar(container, command=table.yview)
+        table.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        table.pack(fill="both", expand=True)
+        table.tag_configure("busy", foreground="#ab5311")
+        table.tag_configure("ok", foreground="#147861")
+        return table
+
+    def set_text(self, widget, value):
+        widget.configure(state="normal")
+        widget.delete("1.0", tk.END)
+        widget.insert("1.0", value)
+        widget.configure(state="disabled")
+
+    def render(self, event=None):
+        selected_process = self.process_table.selection()
+        previous_pid = self.process_table.set(selected_process[0], "PID") if selected_process else None
+        for table in (self.device_table, self.process_table):
+            table.delete(*table.get_children())
+        self.set_text(self.process_details, "")
+        self.set_text(self.raw_text, "")
+        selected = self.table.selection()
+        self.summary.configure(text=f"已添加 {len(self.targets)} 台机器")
+        if not selected:
+            self.selection_title.configure(text="选择机器查看资源")
+            self.resource_status.configure(text="")
+            return
+        row = self.targets[selected[0]]
+        self.selection_title.configure(text=f"{row['target'][0]}  ·  NPU 资源")
+        data = row.get("resources") or {}
+        self.resource_status.configure(text=row.get("resource_status", "等待连接与采集"))
+        devices = data.get("devices", [])
+        processes = data.get("processes", [])
+        for device in devices:
+            self.device_table.insert("", "end", values=(
+                device["id"], device["name"], device["occupation"], device["health"],
+                device["utilization"], device["memory"], device["temperature"], device["power"]),
+                tags=("busy" if device["occupation"] != "未发现占用进程" else "ok",))
+        for index, process in enumerate(processes):
+            self.process_table.insert("", "end", iid=str(index), values=(
+                process["device"], process["pid"], process["name"], process["memory"], process["cwd"]))
+        self.set_text(self.raw_text, data.get("raw", ""))
+        for index, process in enumerate(processes):
+            if str(process["pid"]) == previous_pid:
+                self.process_table.selection_set(str(index))
+                self.show_process()
+
+    def show_process(self, event=None):
+        machine = self.table.selection()
+        selected = self.process_table.selection()
+        if machine and selected:
+            process = self.targets[machine[0]]["resources"]["processes"][int(selected[0])]
+            self.set_text(self.process_details, f"PID {process['pid']} · {process['name']}\n工作目录  {process['cwd']}\n可执行文件  {process['executable']}")
 
     def persist(self):
         try:
@@ -73,6 +173,8 @@ class Monitor:
         ip, port, user = row["target"]
         address = f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
         self.table.insert("", "end", iid=ident, values=(address, user, "等待连接", "—"))
+        if not self.table.selection():
+            self.table.selection_set(ident)
 
     def edit(self):
         if not self.table.selection():
@@ -122,10 +224,12 @@ class Monitor:
             if self.editing == ident:
                 self.editing = None
         self.persist()
+        self.render()
 
     def probe(self, ident, target, password, known):
         ip, port, user = target
         status, key, pause = "连接成功", None, False
+        resources, resource_status = None, "等待采集"
         try:
             with socket.create_connection((ip, port), timeout=5) as sock:
                 with paramiko.Transport(sock) as transport:
@@ -141,6 +245,12 @@ class Monitor:
                         transport.auth_password(user, password)
                         if not transport.is_authenticated():
                             status, pause = "连接失败：需要额外认证", True
+                        else:
+                            try:
+                                resources = npu.collect(transport)
+                                resource_status = resources["warning"] or f"采集成功 · {len(resources['devices'])} 个 NPU · {len(resources['processes'])} 条占用记录"
+                            except Exception as exc:
+                                resource_status = f"NPU 采集失败（SSH 已连接）：{exc}"
         except paramiko.BadAuthenticationType as exc:
             status, pause = "认证失败：服务器不支持密码登录，允许方式 " + ", ".join(exc.allowed_types), True
         except paramiko.AuthenticationException:
@@ -158,11 +268,11 @@ class Monitor:
         except Exception as exc:
             status, pause = f"检测失败：{type(exc).__name__}", True
         finally:
-            self.events.put((ident, status, key, pause))
+            self.events.put((ident, status, key, pause, resources, resource_status))
 
     def tick(self):
         while not self.events.empty():
-            ident, status, key, pause = self.events.get_nowait()
+            ident, status, key, pause, resources, resource_status = self.events.get_nowait()
             row = self.targets.get(ident)
             if row is None:
                 continue
@@ -174,9 +284,13 @@ class Monitor:
                     self.persist()
                 else:
                     status, pause = "已暂停：未信任主机", True
+            row["resources"] = resources
+            row["resource_status"] = resource_status if status == "连接成功" else status
             row["due"] = float("inf") if pause else due
             self.table.set(ident, "连接状态", status)
             self.table.set(ident, "最近检测", datetime.now().strftime("%H:%M:%S"))
+            if ident in self.table.selection():
+                self.render()
         for ident, row in self.targets.items():
             if row["due"] <= time.monotonic():
                 row["due"] = float("inf")
