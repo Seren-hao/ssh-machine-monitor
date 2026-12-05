@@ -12,6 +12,7 @@ from tkinter import messagebox, ttk
 import paramiko
 import storage
 import npu
+from overview import summarize
 
 
 def fingerprint(key):
@@ -22,7 +23,7 @@ def fingerprint(key):
 class Monitor:
     def __init__(self, root):
         self.root = root
-        root.title("Ascend 机器监控 v0.3.0")
+        root.title("Ascend 机器监控 v0.4.0")
         root.geometry("1320x850")
         root.minsize(1040, 720)
         root.configure(bg="#edf2f8")
@@ -57,16 +58,27 @@ class Monitor:
         ttk.Button(form, text="添加 / 更新并连接", command=self.add).grid(row=1, column=4)
         toolbar = ttk.Frame(frame)
         toolbar.pack(fill="x", pady=(14, 8))
-        for title, command in [("编辑机器", self.edit), ("移除机器", self.remove), ("查看连接原因", self.details)]:
+        for title, command in [("编辑机器", self.edit), ("移除机器", self.remove), ("查看连接原因", self.details), ("查看机器详情", self.open_details)]:
             ttk.Button(toolbar, text=title, command=command).pack(side="left", padx=(0, 8))
         ttk.Label(toolbar, text="自动刷新 · 每轮结束后 10 秒").pack(side="right")
-        self.table = self.make_table(frame, ("地址", "用户", "连接状态", "最近检测"), (180, 80, 650, 110), 3)
+        self.pages = ttk.Notebook(frame)
+        self.pages.pack(fill="both", expand=True)
+        fleet = ttk.Frame(self.pages, padding=10)
+        detail = ttk.Frame(self.pages, padding=10)
+        self.pages.add(fleet, text="  所有机器概览  ")
+        self.pages.add(detail, text="  选中机器详情  ")
+        ttk.Label(fleet, text="占用 NPU 按进程记录统计；负载未归属表示有利用率但没有进程记录。双击机器查看详情。",
+                  wraplength=1100).pack(anchor="w", pady=(0, 10))
+        self.table = self.make_table(fleet,
+            ("地址", "连接状态", "占用状态", "占用 NPU", "负载未归属", "平均利用率", "显存 GiB", "进程数", "最近检测"),
+            (170, 100, 135, 90, 95, 95, 145, 65, 100), 12, expand=True)
         self.table.bind("<<TreeviewSelect>>", self.render)
-        self.selection_title = ttk.Label(frame, text="选择机器查看资源", style="Summary.TLabel")
+        self.table.bind("<Double-1>", self.open_details)
+        self.selection_title = ttk.Label(detail, text="选择机器查看资源", style="Summary.TLabel")
         self.selection_title.pack(anchor="w", pady=(14, 6))
-        self.resource_status = ttk.Label(frame, text="", wraplength=1100)
+        self.resource_status = ttk.Label(detail, text="", wraplength=1100)
         self.resource_status.pack(anchor="w", pady=(0, 8))
-        tabs = ttk.Notebook(frame)
+        tabs = ttk.Notebook(detail)
         tabs.pack(fill="both", expand=True)
         overview, raw_tab = ttk.Frame(tabs), ttk.Frame(tabs)
         tabs.add(overview, text="  NPU 与进程  ")
@@ -99,9 +111,9 @@ class Monitor:
             messagebox.showerror("读取保存信息失败", f"无法恢复机器信息，请检查配置文件或 Windows 账户。\n{exc}")
         root.after(100, self.tick)
 
-    def make_table(self, parent, columns, widths, height):
+    def make_table(self, parent, columns, widths, height, expand=False):
         container = ttk.Frame(parent)
-        container.pack(fill="x")
+        container.pack(fill="both", expand=expand)
         table = ttk.Treeview(container, columns=columns, show="headings", height=height, selectmode="browse")
         for name, width in zip(columns, widths):
             table.heading(name, text=name)
@@ -109,10 +121,33 @@ class Monitor:
         scroll = ttk.Scrollbar(container, command=table.yview)
         table.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
+        horizontal = ttk.Scrollbar(container, orient="horizontal", command=table.xview)
+        table.configure(xscrollcommand=horizontal.set)
+        horizontal.pack(side="bottom", fill="x")
         table.pack(fill="both", expand=True)
         table.tag_configure("busy", foreground="#ab5311")
         table.tag_configure("ok", foreground="#147861")
+        table.tag_configure("unknown", foreground="#68788a")
         return table
+
+    def open_details(self, event=None):
+        if self.table.selection():
+            self.render()
+            self.pages.select(1)
+
+    def refresh_overview(self):
+        online = sum(row.get("connection_status") == "连接成功" for row in self.targets.values())
+        known = [row for row in self.targets.values() if (row.get("resources") or {}).get("devices")]
+        busy = sum(summarize(row["resources"])[0].startswith(("有进程占用", "有负载")) for row in known)
+        self.summary.configure(text=f"机器 {len(self.targets)} 台    ·    已连接 {online} 台    ·    有占用或负载 {busy} 台    ·    占用未知 {len(self.targets) - len(known)} 台")
+        for ident, row in self.targets.items():
+            values = summarize(row.get("resources"))
+            for column, value in zip(("占用状态", "占用 NPU", "负载未归属", "平均利用率", "显存 GiB", "进程数"), values):
+                self.table.set(ident, column, value)
+            tag = "unknown" if values[0] == "未知" else "ok"
+            if values[0].startswith(("有进程占用", "有负载")) or "异常" in values[0]:
+                tag = "busy"
+            self.table.item(ident, tags=(tag,))
 
     def set_text(self, widget, value):
         widget.configure(state="normal")
@@ -128,7 +163,7 @@ class Monitor:
         self.set_text(self.process_details, "")
         self.set_text(self.raw_text, "")
         selected = self.table.selection()
-        self.summary.configure(text=f"已添加 {len(self.targets)} 台机器")
+        self.refresh_overview()
         if not selected:
             self.selection_title.configure(text="选择机器查看资源")
             self.resource_status.configure(text="")
@@ -172,9 +207,10 @@ class Monitor:
         self.targets[ident] = row
         ip, port, user = row["target"]
         address = f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
-        self.table.insert("", "end", iid=ident, values=(address, user, "等待连接", "—"))
+        self.table.insert("", "end", iid=ident, values=(address, "等待连接", "未知", "—", "—", "—", "—", "—", "—"))
         if not self.table.selection():
             self.table.selection_set(ident)
+        self.refresh_overview()
 
     def edit(self):
         if not self.table.selection():
@@ -187,7 +223,7 @@ class Monitor:
 
     def details(self):
         if self.table.selection():
-            messagebox.showinfo("连接结果", self.table.set(self.table.selection()[0], "连接状态"))
+            messagebox.showinfo("连接结果", self.targets[self.table.selection()[0]].get("connection_status", "等待连接"))
 
     def add(self):
         ip, port, user, password = [e.get() for e in self.fields]
@@ -284,11 +320,13 @@ class Monitor:
                     self.persist()
                 else:
                     status, pause = "已暂停：未信任主机", True
+            row["connection_status"] = status
             row["resources"] = resources
             row["resource_status"] = resource_status if status == "连接成功" else status
             row["due"] = float("inf") if pause else due
-            self.table.set(ident, "连接状态", status)
+            self.table.set(ident, "连接状态", "已连接" if status == "连接成功" else "连接异常")
             self.table.set(ident, "最近检测", datetime.now().strftime("%H:%M:%S"))
+            self.refresh_overview()
             if ident in self.table.selection():
                 self.render()
         for ident, row in self.targets.items():
