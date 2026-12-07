@@ -2,9 +2,9 @@
 
 ## Windows 软件
 
-从仓库 Releases 下载 `MachineMonitor-v0.7.0.exe`，双击打开，直接在窗口里输入机器信息并操作。该版本自带运行环境。
+从仓库 Releases 下载 `MachineMonitor-v0.7.1.exe`，双击打开，直接在窗口里输入机器信息并操作。该版本自带运行环境。
 
-开发者可运行 `build.cmd` 打包，生成文件位于 `dist/release/MachineMonitor-v0.7.0.exe`。
+开发者可运行 `build.cmd` 打包，生成文件位于 `dist/release/MachineMonitor-v0.7.1.exe`。
 
 Windows 桌面工具。安装带 Tk 的 Python 3.10 或更高版本，在仓库目录运行 `python -m pip install -r requirements.txt`，然后双击「启动监控.cmd」。也可运行 `python monitor.pyw`。
 
@@ -53,3 +53,7 @@ host 清理范围收窄为执行 sync 后写入 drop_caches=1，仅释放内核�
 ## 第七版 v0.7.0
 
 主界面采用同屏上下布局。上方显示所有机器概览，下方跟随当前机器显示设备、进程目录和原始输出，可拖动分隔线调整高度。选中多台机器后，在「对选中机器操作」菜单中选择广播、页缓存释放或结束进程。添加和编辑连接使用独立弹窗。单机按钮根据选择数量启用。支持 Ctrl+A 全选，移除机器需确认。host 清理继续使用 sync 后 drop_caches=1。
+
+## 修复版 v0.7.1
+
+修正缓存清理超时被误标为 NPU 信息采集超时的问题。操作结果区实时显示连接、同步磁盘、释放页缓存和命令完成的进度。缓存清理等待上限调整为 180 秒；超时保留最后输出，并提示远端完成状态未确认，后续需要核查实际状态。超时后不会自动重试。清理范围继续保持 sync 后 drop_caches=1。已通过模拟超时和进度回归测试，未在实际机器重新执行清理。

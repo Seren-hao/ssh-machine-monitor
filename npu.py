@@ -1,18 +1,24 @@
 import json
+import codecs
 import re
 import shlex
 import time
 
 
-def execute(transport, command, timeout=15):
+def execute(transport, command, timeout=15, label="远程命令", on_output=None):
     with transport.open_session(timeout=5) as channel:
         channel.settimeout(timeout)
         channel.exec_command(command)
         output, errors = bytearray(), bytearray()
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         deadline = time.monotonic() + timeout
         while True:
             if channel.recv_ready():
-                output.extend(channel.recv(65536))
+                chunk = channel.recv(65536)
+                output.extend(chunk)
+                decoded = decoder.decode(chunk)
+                if on_output and decoded:
+                    on_output(decoded)
             if channel.recv_stderr_ready():
                 errors.extend(channel.recv_stderr(65536))
             if len(output) + len(errors) > 2_000_000:
@@ -20,7 +26,8 @@ def execute(transport, command, timeout=15):
             if channel.exit_status_ready() and not channel.recv_ready() and not channel.recv_stderr_ready():
                 break
             if time.monotonic() > deadline:
-                raise TimeoutError("NPU 信息采集超时")
+                progress = output.decode("utf-8", errors="replace").strip()[-500:]
+                raise TimeoutError(f"{label}等待超过 {timeout} 秒，远端完成状态未确认。最后输出：{progress or '尚无输出'}")
             time.sleep(0.02)
         code = channel.recv_exit_status()
         stdout = output.decode("utf-8", errors="replace")

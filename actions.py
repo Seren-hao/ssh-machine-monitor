@@ -18,7 +18,9 @@ def command(kind, processes=(), message="", force=False):
             raise ValueError("通知中含有终端控制字符")
         return "printf '%s\\n' " + shlex.quote(message) + " | wall"
     if kind == "cache":
-        return "sync && printf '1\\n' > /proc/sys/vm/drop_caches && printf '已请求释放可回收文件页缓存\\n'"
+        return ("printf '阶段 1/2：正在同步磁盘，等待写回完成\\n' && sync && "
+                "printf '阶段 2/2：同步完成，正在释放可回收文件页缓存\\n' && "
+                "printf '1\\n' > /proc/sys/vm/drop_caches && printf '完成：页缓存释放请求已执行\\n'")
     if kind != "kill":
         raise ValueError("未知操作")
     targets = [(int(p["pid"]), str(p["starttime"])) for p in processes]
@@ -50,7 +52,7 @@ print(json.dumps(results, ensure_ascii=False))
     return "python3 -c " + shlex.quote(script)
 
 
-def run(row, remote_command):
+def run(row, remote_command, kind=None, on_output=None):
     ip, port, user = row["target"]
     with socket.create_connection((ip, port), timeout=5) as sock:
         with paramiko.Transport(sock) as transport:
@@ -64,4 +66,6 @@ def run(row, remote_command):
             transport.auth_password(user, row["password"])
             if not transport.is_authenticated():
                 raise RuntimeError("认证失败")
-            return npu.execute(transport, remote_command, timeout=45)
+            label = {"cache": "host 页缓存清理", "wall": "wall 通知", "kill": "结束进程"}.get(kind, "远程命令")
+            return npu.execute(transport, remote_command, timeout=180 if kind == "cache" else 45,
+                               label=label, on_output=on_output)

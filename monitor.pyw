@@ -24,7 +24,7 @@ def fingerprint(key):
 class Monitor:
     def __init__(self, root):
         self.root = root
-        root.title("Ascend 机器监控 v0.7.0")
+        root.title("Ascend 机器监控 v0.7.1")
         root.geometry("1280x840")
         root.minsize(1000, 680)
         root.configure(bg="#f3f6fa")
@@ -198,8 +198,11 @@ class Monitor:
             for row, remote_command in jobs:
                 address = f"{row['target'][0]}:{row['target'][1]}"
                 try:
-                    output = actions.run(row, remote_command)
-                    pending.put(f"{address}  {output.strip() or '命令执行成功（通知是否被阅读无法确认）'}")
+                    pending.put(f"{address}  正在连接并执行，请等待…")
+                    output = actions.run(row, remote_command, kind=kind,
+                                         on_output=lambda text, host=address: pending.put(f"{host}  {text.strip()}"))
+                    pending.put(f"{address}  命令已正常结束" if output.strip() else
+                                f"{address}  命令执行成功（通知是否被阅读无法确认）")
                 except Exception as exc:
                     pending.put(f"{address}  失败或结果未确认：{exc}")
             pending.put(None)
