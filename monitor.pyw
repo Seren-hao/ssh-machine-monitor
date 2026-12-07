@@ -56,8 +56,6 @@ class Monitor:
         toolbar.pack(fill="x", pady=(0, 10))
         self.selected_label = ttk.Label(toolbar, text="选择机器查看详情")
         self.selected_label.pack(side="left")
-        self.reconnect_button = ttk.Button(toolbar, text="手动连接", command=self.reconnect, state="disabled")
-        self.reconnect_button.pack(side="right", padx=6)
         self.single_buttons = []
         for title, callback in [("编辑连接", self.edit), ("连接诊断", self.details)]:
             button = ttk.Button(toolbar, text=title, command=callback, state="disabled")
@@ -301,7 +299,6 @@ class Monitor:
         names = [self.table.set(ident, "地址") for ident in selected]
         self.selected_label.configure(text=f"已选 {len(names)} 台机器")
         self.operation_menu.configure(state="normal" if names else "disabled")
-        self.reconnect_button.configure(state="normal" if names else "disabled")
         for button in self.single_buttons:
             button.configure(state="normal" if len(names) == 1 else "disabled")
         self.refresh_overview()
@@ -353,7 +350,7 @@ class Monitor:
         row["in_flight"] = False
         if row["paused"]:
             row["due"] = float("inf")
-            row["connection_status"] = "已暂停，等待手动连接"
+            row["connection_status"] = "已暂停，请编辑连接并保存重连"
         self.targets[ident] = row
         ip, port, user = row["target"]
         address = f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
@@ -429,18 +426,6 @@ class Monitor:
         self.persist()
         self.render()
 
-    def reconnect(self):
-        changed = False
-        for ident in self.table.selection():
-            row = self.targets[ident]
-            if row.get("in_flight"):
-                continue
-            row.update(failures=0, paused=False, due=0, connection_status="等待手动连接")
-            self.table.set(ident, "连接状态", "等待连接")
-            changed = True
-        if changed:
-            self.persist()
-
     def probe(self, ident, target, password, known):
         ip, port, user = target
         status, key, pause = "连接成功", None, False
@@ -508,7 +493,7 @@ class Monitor:
                 row["failures"] += 1
                 pause = row["failures"] >= 4
                 display_status = "已暂停 · 重试耗尽" if pause else f"待重试 {row['failures']}/3"
-                status += "；" + ("已重试 3 次，等待手动连接" if pause else f"10 秒后重试 {row['failures']}/3")
+                status += "；" + ("已重试 3 次，请编辑连接并保存重连" if pause else f"10 秒后重试 {row['failures']}/3")
             else:
                 display_status = "已暂停" if pause else "准备连接"
             row["paused"] = pause
