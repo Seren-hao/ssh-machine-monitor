@@ -24,7 +24,7 @@ def fingerprint(key):
 class Monitor:
     def __init__(self, root):
         self.root = root
-        root.title("Ascend 机器监控 v0.7.1")
+        root.title("Ascend 机器监控 v0.7.2")
         root.geometry("1280x840")
         root.minsize(1000, 680)
         root.configure(bg="#f3f6fa")
@@ -56,6 +56,8 @@ class Monitor:
         toolbar.pack(fill="x", pady=(0, 10))
         self.selected_label = ttk.Label(toolbar, text="选择机器查看详情")
         self.selected_label.pack(side="left")
+        self.reconnect_button = ttk.Button(toolbar, text="手动连接", command=self.reconnect, state="disabled")
+        self.reconnect_button.pack(side="right", padx=6)
         self.single_buttons = []
         for title, callback in [("编辑连接", self.edit), ("连接诊断", self.details)]:
             button = ttk.Button(toolbar, text=title, command=callback, state="disabled")
@@ -299,6 +301,7 @@ class Monitor:
         names = [self.table.set(ident, "地址") for ident in selected]
         self.selected_label.configure(text=f"已选 {len(names)} 台机器")
         self.operation_menu.configure(state="normal" if names else "disabled")
+        self.reconnect_button.configure(state="normal" if names else "disabled")
         for button in self.single_buttons:
             button.configure(state="normal" if len(names) == 1 else "disabled")
         self.refresh_overview()
@@ -345,10 +348,18 @@ class Monitor:
     def insert(self, row):
         self.sequence += 1
         ident = str(self.sequence)
+        row.setdefault("failures", 0)
+        row.setdefault("paused", False)
+        row["in_flight"] = False
+        if row["paused"]:
+            row["due"] = float("inf")
+            row["connection_status"] = "已暂停，等待手动连接"
         self.targets[ident] = row
         ip, port, user = row["target"]
         address = f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
         self.table.insert("", "end", iid=ident, values=(address, "等待连接", "未知", "—", "—", "—", "—", "—", "—"))
+        if row["paused"]:
+            self.table.set(ident, "连接状态", "已暂停")
         if not self.table.selection():
             self.table.selection_set(ident)
         self.refresh_overview()
@@ -418,6 +429,18 @@ class Monitor:
         self.persist()
         self.render()
 
+    def reconnect(self):
+        changed = False
+        for ident in self.table.selection():
+            row = self.targets[ident]
+            if row.get("in_flight"):
+                continue
+            row.update(failures=0, paused=False, due=0, connection_status="等待手动连接")
+            self.table.set(ident, "连接状态", "等待连接")
+            changed = True
+        if changed:
+            self.persist()
+
     def probe(self, ident, target, password, known):
         ip, port, user = target
         status, key, pause = "连接成功", None, False
@@ -436,7 +459,7 @@ class Monitor:
                     else:
                         transport.auth_password(user, password)
                         if not transport.is_authenticated():
-                            status, pause = "连接失败：需要额外认证", True
+                            status, pause = "连接失败：需要额外认证", False
                         else:
                             try:
                                 resources = npu.collect(transport)
@@ -444,9 +467,9 @@ class Monitor:
                             except Exception as exc:
                                 resource_status = f"NPU 采集失败（SSH 已连接）：{exc}"
         except paramiko.BadAuthenticationType as exc:
-            status, pause = "认证失败：服务器不支持密码登录，允许方式 " + ", ".join(exc.allowed_types), True
+            status, pause = "认证失败：服务器不支持密码登录，允许方式 " + ", ".join(exc.allowed_types), False
         except paramiko.AuthenticationException:
-            status, pause = "认证失败：用户名或密码错误，或服务器禁止该账户登录（服务器未提供具体原因）", True
+            status, pause = "认证失败：用户名或密码错误，或服务器禁止该账户登录（服务器未提供具体原因）", False
         except ConnectionRefusedError:
             status = "连接失败：端口拒绝连接，请检查 SSH 服务及端口"
         except TimeoutError:
@@ -458,7 +481,7 @@ class Monitor:
         except paramiko.SSHException as exc:
             status = f"SSH 协议或握手失败：{exc}"
         except Exception as exc:
-            status, pause = f"检测失败：{type(exc).__name__}", True
+            status, pause = f"检测失败：{type(exc).__name__}", False
         finally:
             self.events.put((ident, status, key, pause, resources, resource_status))
 
@@ -468,6 +491,8 @@ class Monitor:
             row = self.targets.get(ident)
             if row is None:
                 continue
+            row["in_flight"] = False
+            previous = (row["failures"], row["paused"])
             due = time.monotonic() + 10
             if key:
                 address = self.table.set(ident, "地址")
@@ -476,18 +501,32 @@ class Monitor:
                     self.persist()
                 else:
                     status, pause = "已暂停：未信任主机", True
+            display_status = "已连接"
+            if status == "连接成功":
+                row["failures"] = 0
+            elif not key and not pause:
+                row["failures"] += 1
+                pause = row["failures"] >= 4
+                display_status = "已暂停 · 重试耗尽" if pause else f"待重试 {row['failures']}/3"
+                status += "；" + ("已重试 3 次，等待手动连接" if pause else f"10 秒后重试 {row['failures']}/3")
+            else:
+                display_status = "已暂停" if pause else "准备连接"
+            row["paused"] = pause
+            if previous != (row["failures"], row["paused"]):
+                self.persist()
             row["connection_status"] = status
             row["resources"] = resources
             row["resource_status"] = resource_status if status == "连接成功" else status
             row["due"] = float("inf") if pause else due
-            self.table.set(ident, "连接状态", "已连接" if status == "连接成功" else "连接异常")
+            self.table.set(ident, "连接状态", display_status)
             self.table.set(ident, "最近检测", datetime.now().strftime("%H:%M:%S"))
             self.refresh_overview()
             if ident in self.table.selection():
                 self.render()
         for ident, row in self.targets.items():
-            if row["due"] <= time.monotonic():
+            if not row["paused"] and not row["in_flight"] and row["due"] <= time.monotonic():
                 row["due"] = float("inf")
+                row["in_flight"] = True
                 if not row["key"] or self.table.set(ident, "最近检测") == "—":
                     self.table.set(ident, "连接状态", "正在连接")
                 threading.Thread(target=self.probe, daemon=True, args=(

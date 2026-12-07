@@ -1,7 +1,7 @@
 import copy
 import runpy
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
 import npu
 import storage
@@ -33,6 +33,7 @@ class OverviewTests(unittest.TestCase):
         try:
             with patch.object(storage, "load", return_value=[]):
                 app = module["Monitor"](root)
+            app.persist = Mock()
             for number in range(3):
                 app.insert(dict(target=(f"127.0.0.{number + 1}", 22, "root"),
                                 password="test", key="known", due=float("inf")))
