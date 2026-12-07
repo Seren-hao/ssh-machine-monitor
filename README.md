@@ -2,9 +2,9 @@
 
 ## Windows 软件
 
-从仓库 Releases 下载 `MachineMonitor-v0.6.0.exe`，双击打开，直接在窗口里输入机器信息并操作。该版本自带运行环境。
+从仓库 Releases 下载 `MachineMonitor-v0.7.0.exe`，双击打开，直接在窗口里输入机器信息并操作。该版本自带运行环境。
 
-开发者可运行 `build.cmd` 打包，生成文件位于 `dist/release/MachineMonitor-v0.6.0.exe`。
+开发者可运行 `build.cmd` 打包，生成文件位于 `dist/release/MachineMonitor-v0.7.0.exe`。
 
 Windows 桌面工具。安装带 Tk 的 Python 3.10 或更高版本，在仓库目录运行 `python -m pip install -r requirements.txt`，然后双击「启动监控.cmd」。也可运行 `python monitor.pyw`。
 
@@ -49,3 +49,7 @@ Windows 桌面工具。安装带 Tk 的 Python 3.10 或更高版本，在仓库�
 界面分为机器概览、机器详情、机器管理、批量操作四个页面。概览用于查看状态和选择目标；添加机器与编辑连接在机器管理页完成。批量操作页分别展示通知、页缓存释放和进程结束，并列出已选机器。
 
 host 清理范围收窄为执行 sync 后写入 drop_caches=1，仅释放内核可回收的文件页缓存。文件内容和运行进程继续保留。需要 root 权限，重新读取文件会产生磁盘 I/O，因此仍应在合适时机手动确认执行。当前版本以此说明为准。
+
+## 第七版 v0.7.0
+
+主界面采用同屏上下布局。上方显示所有机器概览，下方跟随当前机器显示设备、进程目录和原始输出，可拖动分隔线调整高度。选中多台机器后，在「对选中机器操作」菜单中选择广播、页缓存释放或结束进程。添加和编辑连接使用独立弹窗。单机按钮根据选择数量启用。支持 Ctrl+A 全选，移除机器需确认。host 清理继续使用 sync 后 drop_caches=1。
