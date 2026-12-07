@@ -87,6 +87,11 @@ import json, os
 result = {}
 for pid in PIDS:
     row = {}
+    try:
+        with open('/proc/%d/stat' % pid) as stream:
+            row['starttime'] = stream.read().rsplit(')', 1)[1].split()[19]
+    except OSError:
+        row['starttime'] = None
     for field, suffix in [('cwd', 'cwd'), ('executable', 'exe')]:
         try:
             row[field] = os.readlink('/proc/%d/%s' % (pid, suffix))

@@ -12,6 +12,7 @@ from tkinter import messagebox, ttk
 import paramiko
 import storage
 import npu
+import actions
 from overview import summarize
 
 
@@ -23,7 +24,7 @@ def fingerprint(key):
 class Monitor:
     def __init__(self, root):
         self.root = root
-        root.title("Ascend 机器监控 v0.4.0")
+        root.title("Ascend 机器监控 v0.5.0")
         root.geometry("1320x850")
         root.minsize(1040, 720)
         root.configure(bg="#edf2f8")
@@ -61,6 +62,12 @@ class Monitor:
         for title, command in [("编辑机器", self.edit), ("移除机器", self.remove), ("查看连接原因", self.details), ("查看机器详情", self.open_details)]:
             ttk.Button(toolbar, text=title, command=command).pack(side="left", padx=(0, 8))
         ttk.Label(toolbar, text="自动刷新 · 每轮结束后 10 秒").pack(side="right")
+        batch = ttk.Frame(frame)
+        batch.pack(fill="x", pady=(0, 8))
+        for title, kind in [("结束 NPU 占用进程", "kill"), ("清理 host 缓存", "cache"), ("发送 wall 通知", "wall")]:
+            ttk.Button(batch, text=title, command=lambda value=kind: self.batch_dialog(value)).pack(side="left", padx=(0, 8))
+        ttk.Label(batch, text="Ctrl / Shift 多选机器；批量操作逐台报告结果").pack(side="left")
+        self.action_busy = False
         self.pages = ttk.Notebook(frame)
         self.pages.pack(fill="both", expand=True)
         fleet = ttk.Frame(self.pages, padding=10)
@@ -72,6 +79,7 @@ class Monitor:
         self.table = self.make_table(fleet,
             ("地址", "连接状态", "占用状态", "占用 NPU", "负载未归属", "平均利用率", "显存 GiB", "进程数", "最近检测"),
             (170, 100, 135, 90, 95, 95, 145, 65, 100), 12, expand=True)
+        self.table.configure(selectmode="extended")
         self.table.bind("<<TreeviewSelect>>", self.render)
         self.table.bind("<Double-1>", self.open_details)
         self.selection_title = ttk.Label(detail, text="选择机器查看资源", style="Summary.TLabel")
@@ -110,6 +118,94 @@ class Monitor:
         except Exception as exc:
             messagebox.showerror("读取保存信息失败", f"无法恢复机器信息，请检查配置文件或 Windows 账户。\n{exc}")
         root.after(100, self.tick)
+
+    def batch_dialog(self, kind):
+        selected = self.table.selection()
+        if not selected:
+            messagebox.showinfo("选择机器", "请先选择一台或多台机器。")
+            return
+        if self.action_busy:
+            messagebox.showinfo("操作进行中", "请等待当前批量操作结束。")
+            return
+        rows = [dict(self.targets[ident]) for ident in selected]
+        dialog = tk.Toplevel(self.root)
+        dialog.title("批量操作确认")
+        dialog.geometry("760x560")
+        dialog.transient(self.root)
+        targets = tk.Text(dialog, height=12, wrap="word")
+        targets.pack(fill="both", expand=True, padx=16, pady=12)
+        plans = []
+        for row in rows:
+            processes = list({p["pid"]: p for p in (row.get("resources") or {}).get("processes", [])}.values())
+            plans.append((row, processes))
+            targets.insert("end", f"{row['target'][0]}:{row['target'][1]}  用户 {row['target'][2]}\n")
+            if kind == "kill":
+                for process in processes:
+                    targets.insert("end", f"  PID {process['pid']}  {process['name']}  {process.get('cwd', '')}\n")
+                if not processes:
+                    targets.insert("end", "  没有可确认的 NPU 占用进程，将跳过\n")
+        targets.configure(state="disabled")
+        force = tk.BooleanVar(value=False)
+        if kind == "kill":
+            ttk.Label(dialog, text="结束以上进程会中断其任务。默认发送 SIGTERM。确认后仅处理这里列出的进程。").pack(padx=16)
+            ttk.Checkbutton(dialog, text="强制结束（SIGKILL）", variable=force).pack(padx=16)
+        if kind == "cache":
+            ttk.Label(dialog, text="执行 sync 后写入 drop_caches=3，释放可回收页缓存、目录项和 inode 缓存。\n需要 root 权限，后续读取可能暂时变慢。").pack(padx=16)
+        notice = tk.Text(dialog, height=5, wrap="word")
+        if kind == "wall":
+            notice.pack(fill="x", padx=16)
+            notice.insert("1.0", actions.DEFAULT_NOTICE)
+            ttk.Label(dialog, text="wall 广播给目标机器上接收通知的登录终端。").pack(padx=16)
+        result = tk.Text(dialog, height=6, wrap="word", state="disabled")
+        result.pack(fill="both", padx=16, pady=8)
+        pending = queue.Queue()
+
+        def worker(jobs):
+            for row, remote_command in jobs:
+                address = f"{row['target'][0]}:{row['target'][1]}"
+                try:
+                    output = actions.run(row, remote_command)
+                    pending.put(f"{address}  {output.strip() or '命令执行成功（通知是否被阅读无法确认）'}")
+                except Exception as exc:
+                    pending.put(f"{address}  失败或结果未确认：{exc}")
+            pending.put(None)
+
+        def poll():
+            while not pending.empty():
+                value = pending.get_nowait()
+                if value is None:
+                    self.action_busy = False
+                    dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+                    return
+                result.configure(state="normal")
+                result.insert("end", value + "\n")
+                result.see("end")
+                result.configure(state="disabled")
+            dialog.after(200, poll)
+
+        def submit():
+            jobs = []
+            try:
+                for row, processes in plans:
+                    if kind == "kill" and not processes:
+                        continue
+                    jobs.append((row, actions.command(kind, processes, notice.get("1.0", "end-1c"), force.get())))
+            except (ValueError, KeyError, TypeError) as exc:
+                messagebox.showerror("无法执行", str(exc), parent=dialog)
+                return
+            if not jobs:
+                messagebox.showinfo("无需执行", "选中的机器没有可处理的进程。", parent=dialog)
+                return
+            if self.action_busy:
+                return
+            self.action_busy = True
+            button.configure(state="disabled")
+            dialog.protocol("WM_DELETE_WINDOW", lambda: None)
+            threading.Thread(target=worker, args=(jobs,), daemon=True).start()
+            poll()
+
+        button = ttk.Button(dialog, text="确认发送" if kind == "wall" else "确认执行", command=submit)
+        button.pack(pady=8)
 
     def make_table(self, parent, columns, widths, height, expand=False):
         container = ttk.Frame(parent)
