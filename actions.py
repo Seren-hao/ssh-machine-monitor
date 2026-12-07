@@ -18,7 +18,7 @@ def command(kind, processes=(), message="", force=False):
             raise ValueError("通知中含有终端控制字符")
         return "printf '%s\\n' " + shlex.quote(message) + " | wall"
     if kind == "cache":
-        return "sync && printf '3\\n' > /proc/sys/vm/drop_caches && printf '已请求释放页缓存、目录项和 inode 缓存\\n'"
+        return "sync && printf '1\\n' > /proc/sys/vm/drop_caches && printf '已请求释放可回收文件页缓存\\n'"
     if kind != "kill":
         raise ValueError("未知操作")
     targets = [(int(p["pid"]), str(p["starttime"])) for p in processes]

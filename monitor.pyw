@@ -24,7 +24,7 @@ def fingerprint(key):
 class Monitor:
     def __init__(self, root):
         self.root = root
-        root.title("Ascend 机器监控 v0.5.0")
+        root.title("Ascend 机器监控 v0.6.0")
         root.geometry("1320x850")
         root.minsize(1040, 720)
         root.configure(bg="#edf2f8")
@@ -39,12 +39,24 @@ class Monitor:
         style.configure("Treeview.Heading", padding=8, background="#dce7f3", foreground="#243d5b")
         style.map("Treeview", background=[("selected", "#d8eaff")], foreground=[("selected", "#12355a")])
         style.configure("TButton", padding=(12, 7))
+        style.configure("TNotebook.Tab", padding=(20, 12))
+        style.configure("TLabelframe", background="#edf2f8")
+        style.configure("TLabelframe.Label", background="#edf2f8", foreground="#263449", font=("Microsoft YaHei UI", 12, "bold"))
         frame = ttk.Frame(root, padding=20)
         frame.pack(fill="both", expand=True)
         ttk.Label(frame, text="Ascend 机器监控", style="Title.TLabel").pack(anchor="w")
         self.summary = ttk.Label(frame, text="添加机器，查看 NPU 和进程占用", style="Summary.TLabel")
         self.summary.pack(anchor="w", pady=(4, 16))
-        form = ttk.Frame(frame)
+        self.pages = ttk.Notebook(frame)
+        self.pages.pack(fill="both", expand=True)
+        fleet = ttk.Frame(self.pages, padding=16)
+        detail = ttk.Frame(self.pages, padding=16)
+        manage = ttk.Frame(self.pages, padding=24)
+        operations = ttk.Frame(self.pages, padding=24)
+        for page, title in [(fleet, "机器概览"), (detail, "机器详情"), (manage, "机器管理"), (operations, "批量操作")]:
+            self.pages.add(page, text=f"  {title}  ")
+        ttk.Label(manage, text="添加或修改连接", style="Summary.TLabel").pack(anchor="w", pady=(0, 16))
+        form = ttk.Frame(manage)
         form.pack(fill="x")
         self.fields = []
         for i, (label, value, width) in enumerate([
@@ -57,25 +69,30 @@ class Monitor:
             entry.grid(row=1, column=i, padx=(0, 8), pady=(5, 0))
             self.fields.append(entry)
         ttk.Button(form, text="添加 / 更新并连接", command=self.add).grid(row=1, column=4)
-        toolbar = ttk.Frame(frame)
+        toolbar = ttk.Frame(manage)
         toolbar.pack(fill="x", pady=(14, 8))
         for title, command in [("编辑机器", self.edit), ("移除机器", self.remove), ("查看连接原因", self.details), ("查看机器详情", self.open_details)]:
             ttk.Button(toolbar, text=title, command=command).pack(side="left", padx=(0, 8))
         ttk.Label(toolbar, text="自动刷新 · 每轮结束后 10 秒").pack(side="right")
-        batch = ttk.Frame(frame)
+        self.selected_label = ttk.Label(operations, text="请在机器概览中选择目标机器", wraplength=1000)
+        self.selected_label.pack(anchor="w", pady=(0, 20))
+        batch = ttk.Frame(operations)
         batch.pack(fill="x", pady=(0, 8))
-        for title, kind in [("结束 NPU 占用进程", "kill"), ("清理 host 缓存", "cache"), ("发送 wall 通知", "wall")]:
-            ttk.Button(batch, text=title, command=lambda value=kind: self.batch_dialog(value)).pack(side="left", padx=(0, 8))
-        ttk.Label(batch, text="Ctrl / Shift 多选机器；批量操作逐台报告结果").pack(side="left")
+        for title, kind, description in [
+            ("发送通知", "wall", "向选中机器的登录终端广播通知，可编辑正文。"),
+            ("释放 host 页缓存", "cache", "先同步磁盘，再释放可回收文件页缓存。需要 root，可能短暂增加磁盘读取。"),
+            ("结束 NPU 进程", "kill", "核对进程清单后发送结束信号，将中断对应任务。"),
+        ]:
+            card = ttk.LabelFrame(batch, text=title, padding=18)
+            card.pack(fill="x", pady=(0, 18))
+            ttk.Label(card, text=description, wraplength=850).pack(side="left")
+            ttk.Button(card, text="选择并确认", command=lambda value=kind: self.batch_dialog(value)).pack(side="right")
         self.action_busy = False
-        self.pages = ttk.Notebook(frame)
-        self.pages.pack(fill="both", expand=True)
-        fleet = ttk.Frame(self.pages, padding=10)
-        detail = ttk.Frame(self.pages, padding=10)
-        self.pages.add(fleet, text="  所有机器概览  ")
-        self.pages.add(detail, text="  选中机器详情  ")
-        ttk.Label(fleet, text="占用 NPU 按进程记录统计；负载未归属表示有利用率但没有进程记录。双击机器查看详情。",
-                  wraplength=1100).pack(anchor="w", pady=(0, 10))
+        fleet_toolbar = ttk.Frame(fleet)
+        fleet_toolbar.pack(fill="x", pady=(0, 12))
+        ttk.Label(fleet_toolbar, text="Ctrl / Shift 多选 · 双击查看详情").pack(side="left")
+        ttk.Button(fleet_toolbar, text="添加机器", command=self.new_machine).pack(side="right")
+        ttk.Button(fleet_toolbar, text="批量操作", command=lambda: self.pages.select(3)).pack(side="right", padx=8)
         self.table = self.make_table(fleet,
             ("地址", "连接状态", "占用状态", "占用 NPU", "负载未归属", "平均利用率", "显存 GiB", "进程数", "最近检测"),
             (170, 100, 135, 90, 95, 95, 145, 65, 100), 12, expand=True)
@@ -129,7 +146,7 @@ class Monitor:
             return
         rows = [dict(self.targets[ident]) for ident in selected]
         dialog = tk.Toplevel(self.root)
-        dialog.title("批量操作确认")
+        dialog.title({"wall": "发送通知", "cache": "释放 host 页缓存", "kill": "结束 NPU 进程"}[kind])
         dialog.geometry("760x560")
         dialog.transient(self.root)
         targets = tk.Text(dialog, height=12, wrap="word")
@@ -150,7 +167,7 @@ class Monitor:
             ttk.Label(dialog, text="结束以上进程会中断其任务。默认发送 SIGTERM。确认后仅处理这里列出的进程。").pack(padx=16)
             ttk.Checkbutton(dialog, text="强制结束（SIGKILL）", variable=force).pack(padx=16)
         if kind == "cache":
-            ttk.Label(dialog, text="执行 sync 后写入 drop_caches=3，释放可回收页缓存、目录项和 inode 缓存。\n需要 root 权限，后续读取可能暂时变慢。").pack(padx=16)
+            ttk.Label(dialog, text="执行 sync 后写入 drop_caches=1，仅释放可回收的文件页缓存。\n文件内容和进程继续保留。需要 root 权限，后续磁盘读取可能暂时增加。").pack(padx=16)
         notice = tk.Text(dialog, height=5, wrap="word")
         if kind == "wall":
             notice.pack(fill="x", padx=16)
@@ -259,6 +276,8 @@ class Monitor:
         self.set_text(self.process_details, "")
         self.set_text(self.raw_text, "")
         selected = self.table.selection()
+        names = [self.table.set(ident, "地址") for ident in selected]
+        self.selected_label.configure(text=f"已选择 {len(names)} 台机器  " + "、".join(names))
         self.refresh_overview()
         if not selected:
             self.selection_title.configure(text="选择机器查看资源")
@@ -308,7 +327,19 @@ class Monitor:
             self.table.selection_set(ident)
         self.refresh_overview()
 
+    def new_machine(self):
+        self.editing = None
+        for entry, value in zip(self.fields, ("", "22", "root", "")):
+            entry.delete(0, tk.END)
+            entry.insert(0, value)
+        self.pages.select(2)
+        self.fields[0].focus_set()
+
     def edit(self):
+        if len(self.table.selection()) != 1:
+            messagebox.showinfo("选择一台机器", "请在概览中选择一台机器进行编辑。")
+            return
+        self.pages.select(2)
         if not self.table.selection():
             return
         self.editing = self.table.selection()[0]

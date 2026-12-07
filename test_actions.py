@@ -6,6 +6,9 @@ import actions
 
 
 class ActionTests(unittest.TestCase):
+    def test_cache_scope(self):
+        self.assertEqual(actions.command("cache"), "sync && printf '1\\n' > /proc/sys/vm/drop_caches && printf '已请求释放可回收文件页缓存\\n'")
+
     def test_wall_is_literal(self):
         message = "请勿占卡\n$(touch /tmp/example); 'test'"
         self.assertEqual(shlex.split(actions.command("wall", message=message)),
