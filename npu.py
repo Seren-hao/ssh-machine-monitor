@@ -14,16 +14,13 @@ SUDO_PROMPT = "__MACHINE_MONITOR_SUDO_PASSWORD__"
 
 def execute(transport, command, timeout=15, label="远程命令", on_output=None, elevation=None):
     settings = elevation or {}
-    mode = settings.get("sudo_mode", "关闭")
-    secret = settings.get("sudo_password") or settings.get("password", "")
-    if mode == "密码":
+    target = settings.get("target")
+    elevate = bool(target and target[2] != "root")
+    secret = settings.get("password", "")
+    if elevate:
         if not secret or "\n" in secret or "\r" in secret:
-            raise SudoError("sudo 密码为空或包含换行，请编辑连接")
-        command = "sudo -k -S -p " + shlex.quote(SUDO_PROMPT) + " -- sh -c " + shlex.quote(command)
-    elif mode == "免密":
-        command = "sudo -n -- sh -c " + shlex.quote(command)
-    elif mode != "关闭":
-        raise SudoError("未知 sudo 模式，请编辑连接")
+            raise SudoError("登录密码为空或包含换行，无法完成自动提权")
+        command = "sudo -k -S -p " + shlex.quote(SUDO_PROMPT) + " -- su - root -c " + shlex.quote(command)
     with transport.open_session(timeout=5) as channel:
         channel.settimeout(timeout)
         channel.exec_command(command)
@@ -40,7 +37,7 @@ def execute(transport, command, timeout=15, label="远程命令", on_output=None
                     on_output(decoded)
             if channel.recv_stderr_ready():
                 errors.extend(channel.recv_stderr(65536))
-                if mode == "密码" and not password_sent and SUDO_PROMPT.encode() in errors:
+                if elevate and not password_sent and SUDO_PROMPT.encode() in errors:
                     channel.sendall((secret + "\n").encode("utf-8"))
                     channel.shutdown_write()
                     password_sent = True
@@ -56,7 +53,7 @@ def execute(transport, command, timeout=15, label="远程命令", on_output=None
         stdout = output.decode("utf-8", errors="replace")
         if code:
             detail = errors.decode("utf-8", errors="replace").replace(SUDO_PROMPT, "").strip() or stdout.strip() or f"命令退出码 {code}"
-            if mode != "关闭":
+            if elevate:
                 detail = detail.replace(secret, "[已隐藏]") if secret else detail
                 raise SudoError(f"sudo 或提权后命令失败：{detail}")
             raise RuntimeError(detail)

@@ -24,7 +24,7 @@ def fingerprint(key):
 class Monitor:
     def __init__(self, root):
         self.root = root
-        root.title("Ascend 机器监控 v0.8.0")
+        root.title("Ascend 机器监控 v0.8.1")
         root.geometry("1280x840")
         root.minsize(1000, 680)
         root.configure(bg="#f3f6fa")
@@ -116,7 +116,7 @@ class Monitor:
         self.entry_window = tk.Toplevel(root)
         self.entry_window.withdraw()
         self.entry_window.title("机器连接")
-        self.entry_window.geometry("540x510")
+        self.entry_window.geometry("460x400")
         self.entry_window.resizable(False, False)
         self.entry_window.transient(root)
         self.entry_window.protocol("WM_DELETE_WINDOW", self.entry_window.withdraw)
@@ -129,16 +129,8 @@ class Monitor:
             entry.insert(0, value)
             entry.grid(row=i, column=1, sticky="ew", pady=10)
             self.fields.append(entry)
-        ttk.Label(form, text="sudo 提权").grid(row=4, column=0, sticky="w", pady=10)
-        self.sudo_mode = ttk.Combobox(form, values=("关闭", "免密", "密码"), state="readonly", width=24)
-        self.sudo_mode.set("关闭")
-        self.sudo_mode.grid(row=4, column=1)
-        ttk.Label(form, text="sudo 密码").grid(row=5, column=0, sticky="w", pady=10)
-        self.sudo_password = ttk.Entry(form, width=26, show="*")
-        self.sudo_password.grid(row=5, column=1)
-        ttk.Label(form, text="密码模式留空时使用 SSH 登录密码", style="Summary.TLabel").grid(row=6, columnspan=2)
-        ttk.Button(form, text="保存并连接", style="Primary.TButton", command=self.add).grid(row=7, column=1, sticky="ew", pady=18)
-        ttk.Label(form, text="密码使用当前 Windows 账户加密保存", style="Summary.TLabel").grid(row=8, columnspan=2)
+        ttk.Button(form, text="保存并连接", style="Primary.TButton", command=self.add).grid(row=4, column=1, sticky="ew", pady=18)
+        ttk.Label(form, text="密码使用当前 Windows 账户加密保存", style="Summary.TLabel").grid(row=5, columnspan=2)
         self.targets = {}
         self.events = queue.Queue()
         self.sequence = 0
@@ -371,8 +363,6 @@ class Monitor:
 
     def new_machine(self):
         self.editing = None
-        self.sudo_mode.set("关闭")
-        self.sudo_password.delete(0, tk.END)
         for entry, value in zip(self.fields, ("", "22", "root", "")):
             entry.delete(0, tk.END)
             entry.insert(0, value)
@@ -390,9 +380,6 @@ class Monitor:
             return
         self.editing = self.table.selection()[0]
         row = self.targets[self.editing]
-        self.sudo_mode.set(row.get("sudo_mode", "关闭"))
-        self.sudo_password.delete(0, tk.END)
-        self.sudo_password.insert(0, row.get("sudo_password", ""))
         for field, value in zip(self.fields, (*row["target"], row["password"])):
             field.delete(0, tk.END)
             field.insert(0, value)
@@ -426,8 +413,7 @@ class Monitor:
             self.table.delete(ident)
         self.editing = None
         self.fields[3].delete(0, tk.END)
-        self.insert(dict(target=target, password=password, key=key, due=0,
-                         sudo_mode=self.sudo_mode.get(), sudo_password=self.sudo_password.get()))
+        self.insert(dict(target=target, password=password, key=key, due=0))
         self.persist()
         self.entry_window.withdraw()
 

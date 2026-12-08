@@ -41,9 +41,7 @@ def save(rows, path=None):
     data = []
     for row in rows:
         data.append(dict(target=row["target"], key=row["key"], paused=row.get("paused", False), failures=row.get("failures", 0),
-                         password=base64.b64encode(protect(row["password"].encode())).decode(),
-                         sudo_mode=row.get("sudo_mode", "关闭"),
-                         sudo_password=base64.b64encode(protect(row.get("sudo_password", "").encode())).decode()))
+                         password=base64.b64encode(protect(row["password"].encode())).decode()))
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(dir=path.parent)
     try:
@@ -68,8 +66,8 @@ def load(path=None):
             raise ValueError("保存的机器信息无效")
         row["target"] = (ip, port, user)
         row["password"] = protect(base64.b64decode(row["password"]), decrypt=True).decode()
-        row["sudo_mode"] = row.get("sudo_mode", "关闭")
-        row["sudo_password"] = protect(base64.b64decode(row["sudo_password"]), decrypt=True).decode() if row.get("sudo_password") else ""
+        row.pop("sudo_mode", None)
+        row.pop("sudo_password", None)
         row["paused"] = bool(row.get("paused", False))
         row["failures"] = max(0, int(row.get("failures", 0)))
         row["due"] = float("inf") if row["paused"] else 0
