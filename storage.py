@@ -41,6 +41,7 @@ def save(rows, path=None):
     data = []
     for row in rows:
         data.append(dict(target=row["target"], key=row["key"], paused=row.get("paused", False), failures=row.get("failures", 0),
+                         proc_password_failed=row.get("proc_password_failed", False),
                          password=base64.b64encode(protect(row["password"].encode())).decode()))
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(dir=path.parent)

@@ -16,11 +16,11 @@ class CommandError(RuntimeError):
         self.stdout, self.stderr, self.code = stdout, stderr, code
 
 
-def execute(transport, command, timeout=15, label="远程命令", on_output=None, elevation=None):
+def execute(transport, command, timeout=15, label="远程命令", on_output=None, elevation=None, stdin_secret=None):
     settings = elevation or {}
     target = settings.get("target")
     elevate = bool(target and target[2] != "root")
-    secret = settings.get("password", "")
+    secret = stdin_secret or settings.get("password", "")
     marker = "__MONITOR_" + uuid.uuid4().hex
     script = (
         'export PATH=/usr/local/Ascend/driver/tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n'
@@ -36,6 +36,8 @@ def execute(transport, command, timeout=15, label="远程命令", on_output=None
     with transport.open_session(timeout=5) as channel:
         channel.settimeout(timeout)
         channel.exec_command(command)
+        if stdin_secret is not None:
+            channel.sendall((json.dumps(stdin_secret) + '\n').encode('utf-8'))
         channel.shutdown_write()
         output, errors = bytearray(), bytearray()
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -45,7 +47,7 @@ def execute(transport, command, timeout=15, label="远程命令", on_output=None
                 chunk = channel.recv(65536)
                 output.extend(chunk)
                 decoded = decoder.decode(chunk)
-                if on_output and decoded:
+                if on_output and decoded and stdin_secret is None:
                     on_output(decoded)
             if channel.recv_stderr_ready():
                 errors.extend(channel.recv_stderr(65536))
@@ -71,12 +73,20 @@ def execute(transport, command, timeout=15, label="远程命令", on_output=None
             time.sleep(0.02)
         code = channel.recv_exit_status()
         stdout = output.decode("utf-8", errors="replace")
+        stderr = errors.decode("utf-8", errors="replace")
+        if stdin_secret:
+            stdout = stdout.replace(stdin_secret, '[已隐藏]')
+            stderr = stderr.replace(stdin_secret, '[已隐藏]')
+        if on_output and stdin_secret is not None and stdout:
+            on_output(stdout)
         if code:
-            detail = errors.decode("utf-8", errors="replace").strip() or stdout.strip() or f"命令退出码 {code}"
+            detail = stderr.strip() or stdout.strip() or f"命令退出码 {code}"
+            if stdin_secret:
+                detail = detail.replace(stdin_secret, '[已隐藏]')
             if elevate:
                 detail = detail.replace(secret, "[已隐藏]") if secret else detail
                 raise SudoError(f"sudo 或提权后命令失败：{detail}。需要服务器允许免交互执行 sudo /bin/sh；仅授权 sudo su 的环境需管理员核对授权。")
-            raise CommandError(detail, stdout, errors.decode("utf-8", errors="replace"), code)
+            raise CommandError(detail, stdout, stderr, code)
         return stdout
 
 
@@ -148,21 +158,27 @@ def parse(raw):
     return dict(devices=devices, processes=processes, raw=raw, warning="")
 
 
-def recover_process_paths(transport, details):
+def recover_process_paths(transport, details, password=None):
+    if getattr(transport, '_monitor_proc_password_failed', False) is True:
+        password = None
     # Only numeric proc paths and fixed read-only commands cross the sudo boundary.
     targets = [(int(pid), field, suffix)
                for pid, row in details.items() if str(pid).isdigit() and int(pid) > 0
                for field, suffix in [('cwd', 'cwd'), ('executable', 'exe')]
                if row.get(field) == '权限不足']
     if not targets:
-        return
+        return []
     script = """
-import json, subprocess, time
+import json, subprocess, time, sys, os
+os.environ['LC_ALL'] = 'C'
 result = {}
+errors = []
+password = json.loads(sys.stdin.readline()) if HAS_PASSWORD else None
 deadline = time.monotonic() + 5
 for pid, field, suffix in TARGETS:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
+        errors.append('进程目录读取达到本轮时间上限')
         break
     try:
         value = subprocess.check_output(
@@ -172,17 +188,53 @@ for pid, field, suffix in TARGETS:
             timeout=min(2, remaining))
         text = value.decode('utf-8', 'replace')
         result.setdefault(str(pid), {})[field] = text[:-1] if text.endswith('\\n') else text
-    except (OSError, subprocess.SubprocessError):
-        # Do not repeatedly invoke a denied or blocked sudo command this refresh.
+    except subprocess.CalledProcessError as exc:
+        error = (exc.stderr or b'').decode('utf-8', 'replace').strip()
+        if password and 'a password is required' in error:
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    errors.append('进程目录读取达到本轮时间上限')
+                    break
+                value = subprocess.check_output(
+                    ['/usr/bin/sudo', '-S', '-p', '', '--', '/usr/bin/readlink', '--',
+                     '/proc/%d/%s' % (pid, suffix)],
+                    input=(password + '\\n').encode('utf-8'), stderr=subprocess.PIPE,
+                    timeout=min(2, remaining))
+                text = value.decode('utf-8', 'replace')
+                result.setdefault(str(pid), {})[field] = text[:-1] if text.endswith('\\n') else text
+                continue
+            except (OSError, subprocess.SubprocessError) as auth_exc:
+                error = (getattr(auth_exc, 'stderr', None) or b'').decode('utf-8', 'replace').strip() or str(auth_exc)
+                errors.append(error.replace(password, '[已隐藏]'))
+                result['_auth_failed'] = True
+                break  # Never retry a rejected password for every process.
+        errors.append(error or 'readlink 未返回路径（进程可能已退出）')
+        if 'sudo:' in error:
+            break
+        # A vanished process must not prevent reading the remaining processes.
+    except (OSError, subprocess.SubprocessError) as exc:
+        errors.append(str(exc))
         break
+result['_errors'] = errors[:3]
 print(json.dumps(result))
-""".replace('TARGETS', repr(targets))
-    recovered = json.loads(execute(transport, 'python3 -c ' + shlex.quote(script),
-                                   timeout=8, label='进程目录只读权限回退'))
+""".replace('TARGETS', repr(targets)).replace('HAS_PASSWORD', repr(bool(password)))
+    kwargs = {'stdin_secret': password} if password else {}
+    try:
+        recovered = json.loads(execute(transport, 'python3 -c ' + shlex.quote(script),
+                                       timeout=8, label='进程目录只读权限回退', **kwargs))
+    except Exception:
+        # An interrupted response cannot prove authentication was not attempted.
+        if password and transport is not None:
+            transport._monitor_proc_password_failed = True
+        raise
+    if recovered.get('_auth_failed') and transport is not None:
+        transport._monitor_proc_password_failed = True
     for pid, field, _ in targets:
         value = recovered.get(str(pid), {}).get(field)
         if isinstance(value, str) and value.startswith('/'):
             details[str(pid)][field] = value
+    return recovered.get('_errors', [])
 
 
 def collect(transport, elevation=None):
@@ -240,12 +292,22 @@ print(json.dumps(result))
 """.replace("PIDS", repr(pids))
     try:
         details = json.loads(execute(transport, "python3 -c " + shlex.quote(script), label="进程目录采集"))
+        recovery_errors = []
         if target and target[2] != 'root':
+            blocked = (elevation or {}).get('proc_password_blocked')
+            password = (elevation or {}).get('password')
+            if blocked is not None and blocked.is_set():
+                password = None
             try:
-                recover_process_paths(transport, details)
-            except Exception:
+                recovery_errors = recover_process_paths(transport, details, password)
+            except Exception as exc:
                 # A directory fallback must not discard already collected data.
-                pass
+                recovery_errors = [str(exc)]
+            finally:
+                if blocked is not None and getattr(transport, '_monitor_proc_password_failed', False) is True:
+                    blocked.set()
+            if blocked is not None and blocked.is_set():
+                recovery_errors.append('密码提权失败或结果未确认，已停止自动密码尝试；请编辑连接并保存重连')
         for process in result["processes"]:
             process.update(details.get(str(process["pid"]), {}))
         denied = sum(any(p.get(field) == '权限不足' for field in ('cwd', 'executable'))
@@ -256,7 +318,14 @@ print(json.dumps(result))
                 result['warning'] += '请检查容器权限、/proc 挂载权限及 PID 命名空间。'
             else:
                 result['warning'] += ('请使用有 /proc 读取权限的账号，或由管理员授权指定 /proc/PID/cwd、exe 的 '
-                                      'sudo -n /usr/bin/readlink -- 查询；现有权限回退未能读取。')
+                                      'sudo /usr/bin/readlink -- 查询；已尝试现有授权与可用的 SSH 登录密码。')
+            if recovery_errors:
+                diagnostic = '; '.join(recovery_errors)
+                password = (elevation or {}).get('password')
+                if password:
+                    diagnostic = diagnostic.replace(password, '[已隐藏]')
+                result['warning'] += ' 具体原因：' + diagnostic[:500]
+                result['raw'] += '\n\n进程目录权限诊断：\n' + diagnostic[:2000]
     except SudoError:
         raise
     except Exception as exc:

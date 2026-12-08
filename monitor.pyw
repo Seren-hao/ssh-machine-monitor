@@ -24,7 +24,7 @@ def fingerprint(key):
 class Monitor:
     def __init__(self, root):
         self.root = root
-        root.title("Ascend 机器监控 v0.8.5")
+        root.title("Ascend 机器监控 v0.8.6")
         root.geometry("1280x840")
         root.minsize(1000, 680)
         root.configure(bg="#f3f6fa")
@@ -349,6 +349,9 @@ class Monitor:
         row.setdefault("failures", 0)
         row.setdefault("paused", False)
         row["in_flight"] = False
+        row["proc_password_blocked"] = threading.Event()
+        if row.get("proc_password_failed", False):
+            row["proc_password_blocked"].set()
         if row["paused"]:
             row["due"] = float("inf")
             row["connection_status"] = "已暂停，请编辑连接并保存重连"
@@ -480,6 +483,9 @@ class Monitor:
             if row is None:
                 continue
             row["in_flight"] = False
+            if row.get("proc_password_failed", False) != row["proc_password_blocked"].is_set():
+                row["proc_password_failed"] = row["proc_password_blocked"].is_set()
+                self.persist()
             previous = (row["failures"], row["paused"])
             due = time.monotonic() + 10
             if key:

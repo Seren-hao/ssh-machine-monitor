@@ -4,6 +4,35 @@ import npu
 
 
 class ExecutionTests(unittest.TestCase):
+    def test_secret_uses_stdin_only(self):
+        transport = MagicMock()
+        channel = transport.open_session.return_value.__enter__.return_value
+        channel.recv_ready.return_value = False
+        channel.recv_stderr_ready.return_value = False
+        channel.exit_status_ready.return_value = True
+        channel.recv_exit_status.return_value = 0
+        npu.execute(transport, 'python3 -c example', stdin_secret='private-password')
+        self.assertNotIn('private-password', channel.exec_command.call_args.args[0])
+        channel.sendall.assert_called_once_with(b'"private-password"\n')
+        channel.shutdown_write.assert_called_once()
+
+    def test_secret_redacted_in_error_fields_and_split_callback(self):
+        transport = MagicMock()
+        channel = transport.open_session.return_value.__enter__.return_value
+        channel.recv_ready.side_effect = [True, True, False]
+        channel.recv.side_effect = [b'pri', b'vate-password']
+        channel.recv_stderr_ready.side_effect = [True, False, False]
+        channel.recv_stderr.return_value = b'private-password denied'
+        channel.exit_status_ready.side_effect = [False, True]
+        channel.recv_exit_status.return_value = 1
+        progress = []
+        with patch.object(npu.time, 'sleep'):
+            with self.assertRaises(npu.CommandError) as error:
+                npu.execute(transport, 'example', stdin_secret='private-password', on_output=progress.append)
+        for value in (str(error.exception), error.exception.stdout, error.exception.stderr, ''.join(progress)):
+            self.assertNotIn('private-password', value)
+            self.assertIn('[已隐藏]', value)
+
     def test_timeout_phases_and_stderr_redaction(self):
         for suffix, expected in [("", "提权或命令启动阶段"),
                                  ("_READY", "执行环境已就绪"),

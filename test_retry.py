@@ -18,6 +18,7 @@ class RetryTests(unittest.TestCase):
             app.insert(dict(target=("127.0.0.1", 22, "root"), password="test",
                             key="known", due=float("inf")))
             row = app.targets["1"]
+            row["proc_password_blocked"].set()
             for attempt in range(1, 5):
                 app.events.put(("1", "认证失败", None, False, None, "等待采集"))
                 app.tick()
@@ -31,6 +32,7 @@ class RetryTests(unittest.TestCase):
                 app.add()
                 row = app.targets["2"]
                 self.assertFalse(row["paused"])
+                self.assertFalse(row["proc_password_blocked"].is_set())
                 self.assertEqual(row["failures"], 0)
                 app.tick()
                 thread.assert_called_once()
@@ -47,9 +49,10 @@ class RetryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "machines.json"
             storage.save([dict(target=("127.0.0.1", 22, "root"), password="test",
-                               key="known", paused=True, failures=4)], path)
+                               key="known", paused=True, failures=4, proc_password_failed=True)], path)
             row = storage.load(path)[0]
             self.assertTrue(row["paused"])
+            self.assertTrue(row["proc_password_failed"])
             self.assertEqual(row["due"], float("inf"))
             self.assertEqual(row["failures"], 4)
 
