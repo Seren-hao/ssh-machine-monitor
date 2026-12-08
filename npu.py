@@ -3,6 +3,7 @@ import codecs
 import re
 import shlex
 import time
+import uuid
 
 
 class SudoError(RuntimeError):
@@ -14,15 +15,22 @@ def execute(transport, command, timeout=15, label="远程命令", on_output=None
     target = settings.get("target")
     elevate = bool(target and target[2] != "root")
     secret = settings.get("password", "")
-    script = command
-    if elevate:
-        command = "sudo su - root"
+    marker = "__MONITOR_" + uuid.uuid4().hex
+    script = (
+        'export PATH=/usr/local/Ascend/driver/tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n'
+        + ('test "$(id -u)" = 0 || exit 1\n' if elevate else "")
+        + f"printf '%s\\n' '{marker}_READY' >&2\n"
+        + f"printf '%s\\n' '{marker}_START' >&2\n"
+        + "(\n" + command + "\n)\n"
+        + "rc=$?\n"
+        + f"printf '{marker}_END:%s\\n' \"$rc\" >&2\n"
+        + 'exit "$rc"'
+    )
+    command = ("sudo -n -- /bin/sh -c " if elevate else "/bin/sh -c ") + shlex.quote(script)
     with transport.open_session(timeout=5) as channel:
         channel.settimeout(timeout)
         channel.exec_command(command)
-        if elevate:
-            channel.sendall(('test "$(id -u)" = 0 || exit 1\n' + script + "\nexit $?\n").encode("utf-8"))
-            channel.shutdown_write()
+        channel.shutdown_write()
         output, errors = bytearray(), bytearray()
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         deadline = time.monotonic() + timeout
@@ -40,8 +48,20 @@ def execute(transport, command, timeout=15, label="远程命令", on_output=None
             if channel.exit_status_ready() and not channel.recv_ready() and not channel.recv_stderr_ready():
                 break
             if time.monotonic() > deadline:
-                progress = output.decode("utf-8", errors="replace").strip()[-500:]
-                raise TimeoutError(f"{label}等待超过 {timeout} 秒，远端完成状态未确认。最后输出：{progress or '尚无输出'}")
+                out_text = output.decode("utf-8", errors="replace")
+                err_text = errors.decode("utf-8", errors="replace")
+                phase = "提权或命令启动阶段" if elevate else "命令启动阶段"
+                if marker + "_READY" in err_text:
+                    phase = "执行环境已就绪"
+                if marker + "_START" in err_text:
+                    phase = "命令执行阶段"
+                if marker + "_END:" in err_text:
+                    phase = "命令已结束，等待 SSH 通道退出"
+                if secret:
+                    out_text = out_text.replace(secret, "[已隐藏]")
+                    err_text = err_text.replace(secret, "[已隐藏]")
+                detail = f"{label}等待超过 {timeout} 秒；{phase}，远端完成状态未确认。\nstdout：{out_text.strip()[-500:] or '无'}\nstderr：{err_text.strip()[-500:] or '无'}"
+                raise TimeoutError(detail)
             time.sleep(0.02)
         code = channel.recv_exit_status()
         stdout = output.decode("utf-8", errors="replace")
@@ -49,7 +69,7 @@ def execute(transport, command, timeout=15, label="远程命令", on_output=None
             detail = errors.decode("utf-8", errors="replace").strip() or stdout.strip() or f"命令退出码 {code}"
             if elevate:
                 detail = detail.replace(secret, "[已隐藏]") if secret else detail
-                raise SudoError(f"sudo 或提权后命令失败：{detail}")
+                raise SudoError(f"sudo 或提权后命令失败：{detail}。需要服务器允许免交互执行 sudo /bin/sh；仅授权 sudo su 的环境需管理员核对授权。")
             raise RuntimeError(detail)
         return stdout
 
@@ -99,7 +119,7 @@ def parse(raw):
 
 
 def collect(transport, elevation=None):
-    raw = execute(transport, "export PATH=/usr/local/Ascend/driver/tools:$PATH; LC_ALL=C npu-smi info", elevation=elevation)
+    raw = execute(transport, "export PATH=/usr/local/Ascend/driver/tools:$PATH; LC_ALL=C npu-smi info", elevation=elevation, label="NPU 信息采集")
     try:
         result = parse(raw)
     except ValueError as exc:
@@ -130,7 +150,7 @@ for pid in PIDS:
 print(json.dumps(result))
 """.replace("PIDS", repr(pids))
     try:
-        details = json.loads(execute(transport, "python3 -c " + shlex.quote(script), elevation=elevation))
+        details = json.loads(execute(transport, "python3 -c " + shlex.quote(script), elevation=elevation, label="进程目录采集"))
         for process in result["processes"]:
             process.update(details.get(str(process["pid"]), {}))
     except SudoError:

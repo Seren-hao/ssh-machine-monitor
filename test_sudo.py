@@ -17,26 +17,27 @@ class SudoTests(unittest.TestCase):
         channel.recv_exit_status.return_value = code
         return transport, channel
 
-    def test_exact_sudo_command_and_same_channel_input(self):
+    def test_noninteractive_command(self):
         transport, channel = self.channel()
         npu.execute(transport, "id -u", elevation={"target": ("127.0.0.1", 22, "user"), "password": "secret"})
-        channel.exec_command.assert_called_once_with("sudo su - root")
-        payload = channel.sendall.call_args.args[0].decode()
-        self.assertIn('test "$(id -u)" = 0 || exit 1', payload)
-        self.assertIn("id -u\nexit $?", payload)
-        self.assertNotIn("secret", payload)
+        command = channel.exec_command.call_args.args[0]
+        self.assertTrue(command.startswith("sudo -n -- /bin/sh -c "))
+        self.assertNotIn("su - root", command)
+        self.assertNotIn("secret", command)
+        self.assertIn("id -u", command)
+        channel.sendall.assert_not_called()
         channel.shutdown_write.assert_called_once()
 
     def test_denied_sudo_reports_failure(self):
         transport, channel = self.channel(b"sudo: a password is required", 1)
         with self.assertRaises(npu.SudoError):
             npu.execute(transport, "id -u", elevation={"target": ("127.0.0.1", 22, "user"), "password": "secret"})
-        channel.exec_command.assert_called_once_with("sudo su - root")
+        self.assertTrue(channel.exec_command.call_args.args[0].startswith("sudo -n -- /bin/sh -c "))
 
     def test_root_executes_directly(self):
         transport, channel = self.channel()
         npu.execute(transport, "id -u", elevation={"target": ("127.0.0.1", 22, "root"), "password": "secret"})
-        channel.exec_command.assert_called_once_with("id -u")
+        self.assertTrue(channel.exec_command.call_args.args[0].startswith("/bin/sh -c "))
         channel.sendall.assert_not_called()
 
     def test_sudo_credentials_roundtrip(self):

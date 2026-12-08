@@ -2,9 +2,9 @@
 
 ## Windows 软件
 
-从仓库 Releases 下载 `MachineMonitor-v0.8.2.exe`，双击打开，直接在窗口里输入机器信息并操作。该版本自带运行环境。
+从仓库 Releases 下载 `MachineMonitor-v0.8.3.exe`，双击打开，直接在窗口里输入机器信息并操作。该版本自带运行环境。
 
-开发者可运行 `build.cmd` 打包，生成文件位于 `dist/release/MachineMonitor-v0.8.2.exe`。
+开发者可运行 `build.cmd` 打包，生成文件位于 `dist/release/MachineMonitor-v0.8.3.exe`。
 
 Windows 桌面工具。安装带 Tk 的 Python 3.10 或更高版本，在仓库目录运行 `python -m pip install -r requirements.txt`，然后双击「启动监控.cmd」。也可运行 `python monitor.pyw`。
 
@@ -81,3 +81,9 @@ host 清理范围收窄为执行 sync 后写入 drop_caches=1，仅释放内核�
 ## 修复版 v0.8.2
 
 非 root 账号在 SSH 执行通道中原样运行 sudo su - root，然后向同一通道输入采集或操作命令，首先核验 id -u 为 0。root 账号直接执行。该模式适用于原命令可以免交互完成的服务器；需要终端或额外认证时显示 sudo 返回的错误。配置界面维持四项登录信息。已核验命令原文和同通道执行流程，非 root 实机尚未验证。
+
+## 修复版 v0.8.3
+
+非 root 自动采集改用 sudo -n -- /bin/sh -c，通过参数传入完整脚本，并显式设置 Ascend 工具和系统 PATH。关闭标准输入，执行器通过 stderr 中的唯一标记识别环境就绪、命令开始、命令结束阶段。采集等待时间保持 15 秒，超时诊断包括阶段及脱敏后的 stdout/stderr 尾部。
+
+需要服务器允许免交互 sudo /bin/sh。需要密码、需要终端或仅允许 sudo su - root 的授权会明确报错，应由管理员核对授权。本版采用免交互模式；未加入密码认证流程。已补测命令封装、sudo 拒绝、阶段超时、stderr 脱敏及延迟退出。本机未保存非 root 账号，其实机验证待补充。
