@@ -68,4 +68,4 @@ def run(row, remote_command, kind=None, on_output=None):
                 raise RuntimeError("认证失败")
             label = {"cache": "host 页缓存清理", "wall": "wall 通知", "kill": "结束进程"}.get(kind, "远程命令")
             return npu.execute(transport, remote_command, timeout=180 if kind == "cache" else 45,
-                               label=label, on_output=on_output)
+                               label=label, on_output=on_output, elevation=row)
