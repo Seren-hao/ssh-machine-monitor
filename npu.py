@@ -9,24 +9,22 @@ class SudoError(RuntimeError):
     pass
 
 
-SUDO_PROMPT = "__MACHINE_MONITOR_SUDO_PASSWORD__"
-
-
 def execute(transport, command, timeout=15, label="远程命令", on_output=None, elevation=None):
     settings = elevation or {}
     target = settings.get("target")
     elevate = bool(target and target[2] != "root")
     secret = settings.get("password", "")
+    script = command
     if elevate:
-        if not secret or "\n" in secret or "\r" in secret:
-            raise SudoError("登录密码为空或包含换行，无法完成自动提权")
-        command = "sudo -k -S -p " + shlex.quote(SUDO_PROMPT) + " -- su - root -c " + shlex.quote(command)
+        command = "sudo su - root"
     with transport.open_session(timeout=5) as channel:
         channel.settimeout(timeout)
         channel.exec_command(command)
+        if elevate:
+            channel.sendall(('test "$(id -u)" = 0 || exit 1\n' + script + "\nexit $?\n").encode("utf-8"))
+            channel.shutdown_write()
         output, errors = bytearray(), bytearray()
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        password_sent = False
         deadline = time.monotonic() + timeout
         while True:
             if channel.recv_ready():
@@ -37,10 +35,6 @@ def execute(transport, command, timeout=15, label="远程命令", on_output=None
                     on_output(decoded)
             if channel.recv_stderr_ready():
                 errors.extend(channel.recv_stderr(65536))
-                if elevate and not password_sent and SUDO_PROMPT.encode() in errors:
-                    channel.sendall((secret + "\n").encode("utf-8"))
-                    channel.shutdown_write()
-                    password_sent = True
             if len(output) + len(errors) > 2_000_000:
                 raise RuntimeError("远端输出过大")
             if channel.exit_status_ready() and not channel.recv_ready() and not channel.recv_stderr_ready():
@@ -52,7 +46,7 @@ def execute(transport, command, timeout=15, label="远程命令", on_output=None
         code = channel.recv_exit_status()
         stdout = output.decode("utf-8", errors="replace")
         if code:
-            detail = errors.decode("utf-8", errors="replace").replace(SUDO_PROMPT, "").strip() or stdout.strip() or f"命令退出码 {code}"
+            detail = errors.decode("utf-8", errors="replace").strip() or stdout.strip() or f"命令退出码 {code}"
             if elevate:
                 detail = detail.replace(secret, "[已隐藏]") if secret else detail
                 raise SudoError(f"sudo 或提权后命令失败：{detail}")

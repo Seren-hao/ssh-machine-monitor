@@ -2,9 +2,9 @@
 
 ## Windows 软件
 
-从仓库 Releases 下载 `MachineMonitor-v0.8.1.exe`，双击打开，直接在窗口里输入机器信息并操作。该版本自带运行环境。
+从仓库 Releases 下载 `MachineMonitor-v0.8.2.exe`，双击打开，直接在窗口里输入机器信息并操作。该版本自带运行环境。
 
-开发者可运行 `build.cmd` 打包，生成文件位于 `dist/release/MachineMonitor-v0.8.1.exe`。
+开发者可运行 `build.cmd` 打包，生成文件位于 `dist/release/MachineMonitor-v0.8.2.exe`。
 
 Windows 桌面工具。安装带 Tk 的 Python 3.10 或更高版本，在仓库目录运行 `python -m pip install -r requirements.txt`，然后双击「启动监控.cmd」。也可运行 `python monitor.pyw`。
 
@@ -77,3 +77,7 @@ host 清理范围收窄为执行 sync 后写入 drop_caches=1，仅释放内核�
 自动按登录用户名处理权限：root 直接执行，其他账号使用 sudo su - root 的登录环境执行命令（通过 su - root -c 指定本次命令）。SSH 每个执行通道均执行相同的切换流程。免密规则自动兼容；需要 sudo 密码时使用 SSH 登录密码，通过标准输入传入。连接界面恢复为 IP、端口、用户名和密码四项。旧版本 sudo 选项与独立 sudo 密码不再参与执行，保存配置时移除。
 
 目标账号须获准执行 sudo su - root。提权错误沿用有限重试和编辑后保存重连流程。特殊 sudo 密码策略或需要交互终端的服务器会返回错误。已通过 root 直连、非 root 命令封装、密码提示和旧配置兼容等本地测试，非 root 实机尚未验证。
+
+## 修复版 v0.8.2
+
+非 root 账号在 SSH 执行通道中原样运行 sudo su - root，然后向同一通道输入采集或操作命令，首先核验 id -u 为 0。root 账号直接执行。该模式适用于原命令可以免交互完成的服务器；需要终端或额外认证时显示 sudo 返回的错误。配置界面维持四项登录信息。已核验命令原文和同通道执行流程，非 root 实机尚未验证。
