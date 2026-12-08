@@ -24,7 +24,7 @@ def fingerprint(key):
 class Monitor:
     def __init__(self, root):
         self.root = root
-        root.title("Ascend 机器监控 v0.8.4")
+        root.title("Ascend 机器监控 v0.8.5")
         root.geometry("1280x840")
         root.minsize(1000, 680)
         root.configure(bg="#f3f6fa")

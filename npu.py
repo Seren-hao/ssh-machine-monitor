@@ -148,6 +148,43 @@ def parse(raw):
     return dict(devices=devices, processes=processes, raw=raw, warning="")
 
 
+def recover_process_paths(transport, details):
+    # Only numeric proc paths and fixed read-only commands cross the sudo boundary.
+    targets = [(int(pid), field, suffix)
+               for pid, row in details.items() if str(pid).isdigit() and int(pid) > 0
+               for field, suffix in [('cwd', 'cwd'), ('executable', 'exe')]
+               if row.get(field) == '权限不足']
+    if not targets:
+        return
+    script = """
+import json, subprocess, time
+result = {}
+deadline = time.monotonic() + 5
+for pid, field, suffix in TARGETS:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        break
+    try:
+        value = subprocess.check_output(
+            ['/usr/bin/sudo', '-n', '--', '/usr/bin/readlink', '--',
+             '/proc/%d/%s' % (pid, suffix)],
+            stdin=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            timeout=min(2, remaining))
+        text = value.decode('utf-8', 'replace')
+        result.setdefault(str(pid), {})[field] = text[:-1] if text.endswith('\\n') else text
+    except (OSError, subprocess.SubprocessError):
+        # Do not repeatedly invoke a denied or blocked sudo command this refresh.
+        break
+print(json.dumps(result))
+""".replace('TARGETS', repr(targets))
+    recovered = json.loads(execute(transport, 'python3 -c ' + shlex.quote(script),
+                                   timeout=8, label='进程目录只读权限回退'))
+    for pid, field, _ in targets:
+        value = recovered.get(str(pid), {}).get(field)
+        if isinstance(value, str) and value.startswith('/'):
+            details[str(pid)][field] = value
+
+
 def collect(transport, elevation=None):
     # Query as the SSH user first. Permission to run npu-smi does not imply
     # permission to run an arbitrary root shell (or vice versa).
@@ -203,8 +240,23 @@ print(json.dumps(result))
 """.replace("PIDS", repr(pids))
     try:
         details = json.loads(execute(transport, "python3 -c " + shlex.quote(script), label="进程目录采集"))
+        if target and target[2] != 'root':
+            try:
+                recover_process_paths(transport, details)
+            except Exception:
+                # A directory fallback must not discard already collected data.
+                pass
         for process in result["processes"]:
             process.update(details.get(str(process["pid"]), {}))
+        denied = sum(any(p.get(field) == '权限不足' for field in ('cwd', 'executable'))
+                     for p in result['processes'])
+        if denied:
+            result['warning'] = f'{denied} 条进程记录的目录或可执行文件权限不足（SSH 和 NPU 采集正常）。'
+            if target and target[2] == 'root':
+                result['warning'] += '请检查容器权限、/proc 挂载权限及 PID 命名空间。'
+            else:
+                result['warning'] += ('请使用有 /proc 读取权限的账号，或由管理员授权指定 /proc/PID/cwd、exe 的 '
+                                      'sudo -n /usr/bin/readlink -- 查询；现有权限回退未能读取。')
     except SudoError:
         raise
     except Exception as exc:

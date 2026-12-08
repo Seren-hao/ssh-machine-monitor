@@ -1,5 +1,27 @@
 # 多机 SSH 连接监控
 
+## v0.8.5 进程目录权限修复
+
+进程目录仍先用 SSH 登录用户读取。仅当 cwd 或 exe 返回权限不足、且登录账号非 root 时，增加一次只读回退：由普通用户 Python 调用 `sudo -n -- /usr/bin/readlink -- /proc/<PID>/cwd` 或 `exe`。不会提权运行 Python 或 shell，不传入密码。目标仅来自 NPU 采集的数字 PID；已读取的目录、可执行文件和 starttime 保留。
+
+回退总预算 5 秒、单次最多 2 秒，首次命令拒绝或失败后停止本轮回退。下一次自动刷新重新尝试。sudo 失败、超时、进程退出或 JSON 错误不会丢弃 NPU 数据；仍受限时在采集状态中提示读取权限不足。
+
+服务器前提：Linux、python3、/usr/bin/sudo 和 /usr/bin/readlink；账号已获得对应只读查询的免交互权限。仅有 npu-smi 授权不足以读取其他用户的进程目录。此源码补丁不修改服务器 sudoers，也不能绕过服务器权限。
+
+管理员可以先在目标服务器用同一 SSH 账号验证（将 PID 替换为当前进程）：
+
+```sh
+sudo -n -- /usr/bin/readlink -- /proc/2316716/cwd
+sudo -n -- /usr/bin/readlink -- /proc/2316716/exe
+```
+
+若需要密码或不允许执行，由管理员按本机 sudo 版本、实际路径及进程信息访问要求授予精确的只读规则，或改用已有 /proc 读取权限的账号。不要为此授予任意 Python、shell 或不受限的命令权限。root 仍无法读取时需检查容器权限及 PID 命名空间。
+
+验证：40 项本地测试通过（新增 8 项）。覆盖回退成功、拒绝、超时、响应损坏、保留已有字段、固定命令参数、root 不重试、进程退出不重试。包含本机 Windows DPAPI 测试。未进行本补丁的远端实机验证。
+
+已提供可直接下载的 EXE。以下历史说明中的“进程目录仅以普通用户读取”由本节替代。
+
+
 ## v0.8.4 采集与双芯片解析修复
 
 自动 NPU 采集先以 SSH 登录用户执行非交互命令。遇到设备权限/DCMI 初始化错误时，非 root 账号只对 `npu-smi info` 尝试 `sudo -n`，不要求 `sudo /bin/sh` 授权，也不启动登录 shell。没有相应免密权限时保留原始错误并显示采集失败；SSH 状态仍为已连接。15 秒执行超时保持不变。
@@ -12,9 +34,9 @@
 
 ## Windows 软件
 
-从仓库 Releases 下载 `MachineMonitor-v0.8.4.exe`，双击打开，直接在窗口里输入机器信息并操作。该版本自带运行环境。
+从仓库 Releases 下载 `MachineMonitor-v0.8.5.exe`，双击打开，直接在窗口里输入机器信息并操作。该版本自带运行环境。
 
-开发者可运行 `build.cmd` 打包，生成文件位于 `dist/release/MachineMonitor-v0.8.4.exe`。
+开发者可运行 `build.cmd` 打包，生成文件位于 `dist/release/MachineMonitor-v0.8.5.exe`。
 
 Windows 桌面工具。安装带 Tk 的 Python 3.10 或更高版本，在仓库目录运行 `python -m pip install -r requirements.txt`，然后双击「启动监控.cmd」。也可运行 `python monitor.pyw`。
 
