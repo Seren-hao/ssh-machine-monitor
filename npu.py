@@ -10,6 +10,12 @@ class SudoError(RuntimeError):
     pass
 
 
+class CommandError(RuntimeError):
+    def __init__(self, detail, stdout, stderr, code):
+        super().__init__(detail)
+        self.stdout, self.stderr, self.code = stdout, stderr, code
+
+
 def execute(transport, command, timeout=15, label="远程命令", on_output=None, elevation=None):
     settings = elevation or {}
     target = settings.get("target")
@@ -70,7 +76,7 @@ def execute(transport, command, timeout=15, label="远程命令", on_output=None
             if elevate:
                 detail = detail.replace(secret, "[已隐藏]") if secret else detail
                 raise SudoError(f"sudo 或提权后命令失败：{detail}。需要服务器允许免交互执行 sudo /bin/sh；仅授权 sudo su 的环境需管理员核对授权。")
-            raise RuntimeError(detail)
+            raise CommandError(detail, stdout, errors.decode("utf-8", errors="replace"), code)
         return stdout
 
 
@@ -93,6 +99,28 @@ def parse(raw):
                 continue
             processes.append(dict(device="/".join(ids), pid=int(cells[1]), name=cells[2],
                                   memory=cells[3], cwd="待采集", executable="待采集"))
+        elif len(cells) == 3 and re.fullmatch(r"\d+\s+\S*[A-Za-z]\S*", cells[0]):
+            # 26.x: NPU and model share a cell; each NPU has multiple chips.
+            number, name = cells[0].split(None, 1)
+            metrics = cells[2].split()
+            current = dict(id=number, npu_id=number, name=name, health=cells[1],
+                           power=metrics[0] if metrics else "—",
+                           temperature=metrics[1] if len(metrics) > 1 else "—",
+                           utilization="—", memory="—")
+            devices.append(current)
+        elif current and len(cells) == 3 and re.fullmatch(r"\d+\s+\d+", cells[0]):
+            chip, physical = cells[0].split()
+            if "chip_id" in current:
+                current = dict(current)
+                devices.append(current)
+            current.update(id=current["npu_id"] + "/" + chip,
+                           chip_id=chip, physical_id=physical)
+            values = cells[2].split()
+            pairs = re.findall(r"(\d+)\s*/\s*(\d+)", cells[2])
+            if values:
+                current["utilization"] = values[0]
+            if pairs:
+                current["memory"] = " / ".join(pairs[-1])
         elif len(cells) >= 4 and cells[0].isdigit():
             metrics = cells[3].split()
             current = dict(id=cells[0], name=cells[1], health=cells[2],
@@ -110,16 +138,40 @@ def parse(raw):
     if not devices:
         raise ValueError("未识别到 NPU 设备，可能是驱动输出格式不受支持")
     for device in devices:
-        matching = [p for p in processes if p["device"].split("/")[0] == device["id"]]
+        matching = [p for p in processes
+                    if (p["device"] == device["id"] if "/" in p["device"] and "/" in device["id"]
+                        else p["device"].split("/")[0] == device["id"].split("/")[0])]
         utilization = device["utilization"]
         device["occupation"] = "被占用" if matching else "未发现占用进程"
-        if not matching and utilization.isdigit() and int(utilization) > 0:
+        if not matching and re.fullmatch(r"\d+(?:\.\d+)?", utilization) and float(utilization) > 0:
             device["occupation"] = "有负载，进程未报告"
     return dict(devices=devices, processes=processes, raw=raw, warning="")
 
 
 def collect(transport, elevation=None):
-    raw = execute(transport, "export PATH=/usr/local/Ascend/driver/tools:$PATH; LC_ALL=C npu-smi info", elevation=elevation, label="NPU 信息采集")
+    # Query as the SSH user first. Permission to run npu-smi does not imply
+    # permission to run an arbitrary root shell (or vice versa).
+    resolve = 'export PATH=/usr/local/bin:/usr/local/sbin:$PATH; npu_bin=$(command -v npu-smi) || exit 127; '
+    command = resolve + 'LC_ALL=C "$npu_bin" info 2>&1'
+    failure = None
+    try:
+        raw = execute(transport, command, label="NPU 信息采集")
+    except CommandError as exc:
+        failure = exc
+        raw = exc.stdout + "\n" + exc.stderr
+    access_error = re.search(r"dcmi module initialize failed|DrvMngGetConsoleLogLevel failed|permission denied", raw, re.I)
+    target = (elevation or {}).get("target")
+    if access_error and target and target[2] != "root":
+        try:
+            raw = execute(transport, resolve + 'LC_ALL=C sudo -n -- "$npu_bin" info 2>&1',
+                          label="NPU 信息采集（sudo npu-smi）")
+            failure = None
+        except CommandError as exc:
+            return dict(devices=[], processes=[], raw=raw + "\n" + exc.stdout + "\n" + exc.stderr,
+                        warning="NPU 访问失败，sudo npu-smi 也未成功（SSH 已连接）：" + str(exc))
+    if failure or re.search(r"dcmi module initialize failed|DrvMngGetConsoleLogLevel failed", raw, re.I):
+        return dict(devices=[], processes=[], raw=raw,
+                    warning="NPU 命令失败（SSH 已连接），请检查设备权限或驱动：" + (str(failure) if failure else raw.strip()))
     try:
         result = parse(raw)
     except ValueError as exc:
@@ -150,7 +202,7 @@ for pid in PIDS:
 print(json.dumps(result))
 """.replace("PIDS", repr(pids))
     try:
-        details = json.loads(execute(transport, "python3 -c " + shlex.quote(script), elevation=elevation, label="进程目录采集"))
+        details = json.loads(execute(transport, "python3 -c " + shlex.quote(script), label="进程目录采集"))
         for process in result["processes"]:
             process.update(details.get(str(process["pid"]), {}))
     except SudoError:

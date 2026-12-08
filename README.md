@@ -1,10 +1,20 @@
 # 多机 SSH 连接监控
 
+## v0.8.4 采集与双芯片解析修复
+
+自动 NPU 采集先以 SSH 登录用户执行非交互命令。遇到设备权限/DCMI 初始化错误时，非 root 账号只对 `npu-smi info` 尝试 `sudo -n`，不要求 `sudo /bin/sh` 授权，也不启动登录 shell。没有相应免密权限时保留原始错误并显示采集失败；SSH 状态仍为已连接。15 秒执行超时保持不变。
+
+兼容 npu-smi 26.0.rc1 的三列表格和 Ascend910 双芯片输出，设备 ID 显示为“卡号/芯片号”，每张卡的两个芯片分别计数。8 卡机器显示 16 个芯片；进程按卡号和芯片号精确匹配，显存与平均利用率按芯片汇总。原有 Ascend950DT 格式继续支持。
+
+进程目录以登录用户权限读取。无权读取其他用户进程的 `/proc` 链接时显示“权限不足”；不会为读取目录申请任意 root shell。广播、清缓存、结束进程的命令与授权流程保持原样。
+
+以下历史版本说明描述各版原始行为；本节是此补丁的采集行为。
+
 ## Windows 软件
 
-从仓库 Releases 下载 `MachineMonitor-v0.8.3.exe`，双击打开，直接在窗口里输入机器信息并操作。该版本自带运行环境。
+从仓库 Releases 下载 `MachineMonitor-v0.8.4.exe`，双击打开，直接在窗口里输入机器信息并操作。该版本自带运行环境。
 
-开发者可运行 `build.cmd` 打包，生成文件位于 `dist/release/MachineMonitor-v0.8.3.exe`。
+开发者可运行 `build.cmd` 打包，生成文件位于 `dist/release/MachineMonitor-v0.8.4.exe`。
 
 Windows 桌面工具。安装带 Tk 的 Python 3.10 或更高版本，在仓库目录运行 `python -m pip install -r requirements.txt`，然后双击「启动监控.cmd」。也可运行 `python monitor.pyw`。
 

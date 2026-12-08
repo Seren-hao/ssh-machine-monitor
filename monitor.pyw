@@ -24,7 +24,7 @@ def fingerprint(key):
 class Monitor:
     def __init__(self, root):
         self.root = root
-        root.title("Ascend 机器监控 v0.8.3")
+        root.title("Ascend 机器监控 v0.8.4")
         root.geometry("1280x840")
         root.minsize(1000, 680)
         root.configure(bg="#f3f6fa")
@@ -81,6 +81,7 @@ class Monitor:
         self.table = self.make_table(fleet,
             ("地址", "连接状态", "占用状态", "占用 NPU", "负载未归属", "平均利用率", "显存 GiB", "进程数", "最近检测"),
             (175, 90, 135, 85, 90, 90, 145, 60, 100), 5, expand=True)
+        self.table.heading("占用 NPU", text="占用 / 总单元")
         self.table.configure(selectmode="extended")
         self.table.bind("<<TreeviewSelect>>", self.render)
         self.table.bind("<Double-1>", self.open_details)
@@ -111,7 +112,7 @@ class Monitor:
         raw_scroll.pack(side="bottom", fill="x")
         self.raw_text.pack(fill="both", expand=True)
         self.raw_text.configure(xscrollcommand=raw_scroll.set, state="disabled")
-        ttk.Label(frame, text="自动刷新 · 每轮结束后 10 秒    ｜    Ctrl / Shift 多选，Ctrl+A 全选    ｜    拖动中间分隔线调整详情区域",
+        ttk.Label(frame, text="自动刷新 · 10 秒    ｜    双芯片按芯片统计    ｜    Ctrl / Shift 多选，Ctrl+A 全选    ｜    拖动中间分隔线调整详情区域",
                   style="Summary.TLabel").pack(anchor="w", pady=(10, 0))
         self.entry_window = tk.Toplevel(root)
         self.entry_window.withdraw()
@@ -448,9 +449,9 @@ class Monitor:
                         else:
                             try:
                                 resources = npu.collect(transport, elevation=elevation)
-                                resource_status = resources["warning"] or f"采集成功 · {len(resources['devices'])} 个 NPU · {len(resources['processes'])} 条占用记录"
+                                resource_status = resources["warning"] or f"采集成功 · {len(resources['devices'])} 个设备单元 · {len(resources['processes'])} 条占用记录"
                             except npu.SudoError as exc:
-                                status = str(exc)
+                                resource_status = f"NPU 采集权限不足（SSH 已连接）：{exc}"
                             except Exception as exc:
                                 resource_status = f"NPU 采集失败（SSH 已连接）：{exc}"
         except paramiko.BadAuthenticationType as exc:
