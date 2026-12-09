@@ -4,6 +4,7 @@ import re
 import shlex
 import time
 import uuid
+import paramiko
 
 
 class SudoError(RuntimeError):
@@ -237,6 +238,18 @@ print(json.dumps(result))
     return recovered.get('_errors', [])
 
 
+def read_process_details(transport, script):
+    # Retry only read-only queries on a still authenticated transport.
+    # Never retry sudo authentication or deterministic command failures here.
+    for attempt in range(2):
+        try:
+            return execute(transport, "python3 -c " + shlex.quote(script),
+                           label="进程目录采集")
+        except (EOFError, OSError, paramiko.SSHException):
+            if attempt or transport is None or not transport.is_active():
+                raise
+
+
 def collect(transport, elevation=None):
     # Query as the SSH user first. Permission to run npu-smi does not imply
     # permission to run an arbitrary root shell (or vice versa).
@@ -276,7 +289,7 @@ for pid in PIDS:
     try:
         with open('/proc/%d/stat' % pid) as stream:
             row['starttime'] = stream.read().rsplit(')', 1)[1].split()[19]
-    except OSError:
+    except (OSError, IndexError, ValueError):
         row['starttime'] = None
     for field, suffix in [('cwd', 'cwd'), ('executable', 'exe')]:
         try:
@@ -291,7 +304,7 @@ for pid in PIDS:
 print(json.dumps(result))
 """.replace("PIDS", repr(pids))
     try:
-        details = json.loads(execute(transport, "python3 -c " + shlex.quote(script), label="进程目录采集"))
+        details = json.loads(read_process_details(transport, script))
         recovery_errors = []
         if target and target[2] != 'root':
             blocked = (elevation or {}).get('proc_password_blocked')
@@ -329,7 +342,12 @@ print(json.dumps(result))
     except SudoError:
         raise
     except Exception as exc:
-        result["warning"] = f"进程目录读取失败（需要远端 python3 和 /proc 访问权限）：{exc}"
+        detail = str(exc)
+        password = (elevation or {}).get("password")
+        if password:
+            detail = detail.replace(password, "[已隐藏]")
+        result["warning"] = f"进程目录读取失败（NPU 数据已保留）：{detail}"
+        result["raw"] += "\n\n进程目录采集诊断：\n" + detail[:2000]
         for process in result["processes"]:
             process["cwd"] = process["executable"] = "读取失败，见状态提示"
     return result

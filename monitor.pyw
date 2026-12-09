@@ -24,7 +24,7 @@ def fingerprint(key):
 class Monitor:
     def __init__(self, root):
         self.root = root
-        root.title("Ascend 机器监控 v0.8.6")
+        root.title("Ascend 机器监控 v0.9.0")
         root.geometry("1280x840")
         root.minsize(1000, 680)
         root.configure(bg="#f3f6fa")
@@ -250,8 +250,8 @@ class Monitor:
         container.pack(fill="both", expand=expand)
         table = ttk.Treeview(container, columns=columns, show="headings", height=height, selectmode="browse")
         for name, width in zip(columns, widths):
-            table.heading(name, text=name)
-            table.column(name, width=width, minwidth=45)
+            table.heading(name, text=name, anchor="center")
+            table.column(name, width=width, minwidth=45, anchor="center")
         scroll = ttk.Scrollbar(container, command=table.yview)
         table.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
