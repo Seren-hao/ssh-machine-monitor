@@ -17,11 +17,21 @@ class CommandError(RuntimeError):
         self.stdout, self.stderr, self.code = stdout, stderr, code
 
 
-def execute(transport, command, timeout=15, label="远程命令", on_output=None, elevation=None, stdin_secret=None):
+def _redact(text, secrets_list):
+    for item in secrets_list:
+        if item:
+            text = text.replace(item, "[已隐藏]")
+    return text
+
+
+def execute(transport, command, timeout=15, label="远程命令", on_output=None, elevation=None,
+            stdin_secret=None, stdin_payload=None, redact_secrets=()):
     settings = elevation or {}
     target = settings.get("target")
     elevate = bool(target and target[2] != "root")
     secret = stdin_secret or settings.get("password", "")
+    secrets_to_redact = [item for item in (secret, stdin_secret, *redact_secrets) if isinstance(item, str) and item]
+    sensitive_stream = (stdin_secret is not None) or bool(redact_secrets)
     marker = "__MONITOR_" + uuid.uuid4().hex
     script = (
         'export PATH=/usr/local/Ascend/driver/tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n'
@@ -37,7 +47,9 @@ def execute(transport, command, timeout=15, label="远程命令", on_output=None
     with transport.open_session(timeout=5) as channel:
         channel.settimeout(timeout)
         channel.exec_command(command)
-        if stdin_secret is not None:
+        if stdin_payload is not None:
+            channel.sendall((json.dumps(stdin_payload, ensure_ascii=False) + '\n').encode('utf-8'))
+        elif stdin_secret is not None:
             channel.sendall((json.dumps(stdin_secret) + '\n').encode('utf-8'))
         channel.shutdown_write()
         output, errors = bytearray(), bytearray()
@@ -48,7 +60,7 @@ def execute(transport, command, timeout=15, label="远程命令", on_output=None
                 chunk = channel.recv(65536)
                 output.extend(chunk)
                 decoded = decoder.decode(chunk)
-                if on_output and decoded and stdin_secret is None:
+                if on_output and decoded and not sensitive_stream:
                     on_output(decoded)
             if channel.recv_stderr_ready():
                 errors.extend(channel.recv_stderr(65536))
@@ -57,8 +69,8 @@ def execute(transport, command, timeout=15, label="远程命令", on_output=None
             if channel.exit_status_ready() and not channel.recv_ready() and not channel.recv_stderr_ready():
                 break
             if time.monotonic() > deadline:
-                out_text = output.decode("utf-8", errors="replace")
-                err_text = errors.decode("utf-8", errors="replace")
+                out_text = _redact(output.decode("utf-8", errors="replace"), secrets_to_redact)
+                err_text = _redact(errors.decode("utf-8", errors="replace"), secrets_to_redact)
                 phase = "提权或命令启动阶段" if elevate else "命令启动阶段"
                 if marker + "_READY" in err_text:
                     phase = "执行环境已就绪"
@@ -66,26 +78,22 @@ def execute(transport, command, timeout=15, label="远程命令", on_output=None
                     phase = "命令执行阶段"
                 if marker + "_END:" in err_text:
                     phase = "命令已结束，等待 SSH 通道退出"
-                if secret:
-                    out_text = out_text.replace(secret, "[已隐藏]")
-                    err_text = err_text.replace(secret, "[已隐藏]")
                 detail = f"{label}等待超过 {timeout} 秒；{phase}，远端完成状态未确认。\nstdout：{out_text.strip()[-500:] or '无'}\nstderr：{err_text.strip()[-500:] or '无'}"
                 raise TimeoutError(detail)
             time.sleep(0.02)
         code = channel.recv_exit_status()
         stdout = output.decode("utf-8", errors="replace")
         stderr = errors.decode("utf-8", errors="replace")
-        if stdin_secret:
-            stdout = stdout.replace(stdin_secret, '[已隐藏]')
-            stderr = stderr.replace(stdin_secret, '[已隐藏]')
-        if on_output and stdin_secret is not None and stdout:
+        if sensitive_stream:
+            stdout = _redact(stdout, secrets_to_redact)
+            stderr = _redact(stderr, secrets_to_redact)
+        if on_output and sensitive_stream and stdout:
             on_output(stdout)
         if code:
             detail = stderr.strip() or stdout.strip() or f"命令退出码 {code}"
-            if stdin_secret:
-                detail = detail.replace(stdin_secret, '[已隐藏]')
+            if secrets_to_redact:
+                detail = _redact(detail, secrets_to_redact)
             if elevate:
-                detail = detail.replace(secret, "[已隐藏]") if secret else detail
                 raise SudoError(f"sudo 或提权后命令失败：{detail}。需要服务器允许免交互执行 sudo /bin/sh；仅授权 sudo su 的环境需管理员核对授权。")
             raise CommandError(detail, stdout, stderr, code)
         return stdout
