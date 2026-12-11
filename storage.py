@@ -40,9 +40,13 @@ def save(rows, path=None):
     path = path or config_path()
     data = []
     for row in rows:
-        data.append(dict(target=row["target"], key=row["key"], paused=row.get("paused", False), failures=row.get("failures", 0),
-                         proc_password_failed=row.get("proc_password_failed", False),
-                         password=base64.b64encode(protect(row["password"].encode())).decode()))
+        item = dict(target=row["target"], key=row["key"], paused=row.get("paused", False), failures=row.get("failures", 0),
+                    proc_password_failed=row.get("proc_password_failed", False),
+                    password=base64.b64encode(protect(row["password"].encode())).decode())
+        if row.get("exclusive"):
+            encoded = json.dumps(row["exclusive"], ensure_ascii=False).encode("utf-8")
+            item["exclusive"] = base64.b64encode(protect(encoded)).decode()
+        data.append(item)
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(dir=path.parent)
     try:
@@ -67,6 +71,11 @@ def load(path=None):
             raise ValueError("保存的机器信息无效")
         row["target"] = (ip, port, user)
         row["password"] = protect(base64.b64decode(row["password"]), decrypt=True).decode()
+        if row.get("exclusive"):
+            decoded = protect(base64.b64decode(row["exclusive"]), decrypt=True).decode("utf-8")
+            row["exclusive"] = json.loads(decoded)
+        else:
+            row["exclusive"] = None
         row.pop("sudo_mode", None)
         row.pop("sudo_password", None)
         row["paused"] = bool(row.get("paused", False))
