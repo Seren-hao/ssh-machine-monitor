@@ -1,0 +1,47 @@
+name: Apple Silicon monitor
+on:
+  push:
+    branches: [macos/monitor-0.11.1]
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          architecture: arm64
+      - name: Install dependencies
+        run: |
+          test "$(uname -m)" = arm64
+          python -m pip install -r requirements.txt pyinstaller
+          python -c "import tkinter; print(tkinter.TkVersion)"
+      - name: Test with an isolated keychain
+        run: |
+          vault="$RUNNER_TEMP/monitor.keychain-db"
+          pass=$(openssl rand -hex 24)
+          security create-keychain -p "$pass" "$vault"
+          security unlock-keychain -p "$pass" "$vault"
+          security list-keychains -d user -s "$vault"
+          security default-keychain -d user -s "$vault"
+          python -m unittest discover -v
+      - name: Build and verify
+        run: |
+          python -m PyInstaller --windowed --onedir --target-arch arm64 --name AscendMonitor --osx-bundle-identifier com.serenhao.AscendMonitor --collect-all keyring monitor.pyw
+          app=dist/AscendMonitor.app
+          exe="$app/Contents/MacOS/AscendMonitor"
+          file "$exe"
+          test "$(lipo -archs "$exe")" = arm64
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          python -c "import subprocess; subprocess.run(['$exe','--smoke-test'],check=True,timeout=60)"
+          ditto -c -k --sequesterRsrc --keepParent "$app" AscendMonitor-v0.11.1-macOS-arm64.zip
+          shasum -a 256 AscendMonitor-v0.11.1-macOS-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-arm64
+          path: AscendMonitor-v0.11.1-macOS-arm64.zip
+          if-no-files-found: error
