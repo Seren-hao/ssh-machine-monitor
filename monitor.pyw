@@ -1,103 +1,79 @@
-import base64
-import calendar
-import concurrent.futures
-import ctypes
-from ctypes import wintypes
-import hashlib
+import contextlib
 import ipaddress
 import os
-from pathlib import Path
 import queue
 import socket
 import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
-from datetime import datetime, timedelta
-from tkinter import filedialog, messagebox, ttk
+from datetime import datetime
+from tkinter import messagebox, ttk
 
 import paramiko
-import storage
-import npu
-import ssh_auth
-import ssh_keys
-from overview import summarize
+from core import ssh_auth, npu, platform_utils, ssh_keys, ssh_transport, storage
+from core.overview import summarize
+from core.platform_utils import (
+    IS_MACOS,
+    IS_WINDOWS,
+    MONO_FONT,
+    TERMINAL_MENU_LABEL,
+    UI_FONT,
+    acquire_single_instance_lock,
+    release_single_instance_lock,
+    set_prevent_idle_sleep,
+)
+from core.ssh_transport import host_key_fingerprint as fingerprint
+from ui import (
+    BatchDialogsMixin,
+    ConnectionInfoMixin,
+    GroupDialogsMixin,
+    ProcessPanelMixin,
+    SshKeysDialogsMixin,
+    TableInteractionMixin,
+)
 
 
-def fingerprint(key):
-    digest = hashlib.sha256(key.asbytes()).digest()
-    return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
+class Monitor(
+    TableInteractionMixin,
+    ProcessPanelMixin,
+    ConnectionInfoMixin,
+    GroupDialogsMixin,
+    SshKeysDialogsMixin,
+    BatchDialogsMixin,
+):
+    TERMINAL_MENU_LABEL = TERMINAL_MENU_LABEL
 
-
-ERROR_ALREADY_EXISTS = 183
-
-
-def acquire_single_instance_lock(name="Local\\AscendMachineMonitorSingleInstance"):
-    if os.name != "nt":
-        return None
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
-    kernel32.CreateMutexW.restype = wintypes.HANDLE
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
-    handle = kernel32.CreateMutexW(None, False, name)
-    if not handle:
-        return None
-    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
-        kernel32.CloseHandle(handle)
-        return False
-    return handle
-
-
-def release_single_instance_lock(handle):
-    if os.name != "nt" or not handle:
-        return
-    try:
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel32.CloseHandle.restype = wintypes.BOOL
-        kernel32.CloseHandle(handle)
-    except Exception:
-        pass
-
-
-ES_CONTINUOUS = 0x80000000
-ES_SYSTEM_REQUIRED = 0x00000001
-
-
-def set_prevent_idle_sleep(enabled):
-    if os.name != "nt":
-        return False
-    try:
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
-        kernel32.SetThreadExecutionState.restype = wintypes.DWORD
-        flags = (ES_CONTINUOUS | ES_SYSTEM_REQUIRED) if enabled else ES_CONTINUOUS
-        return bool(kernel32.SetThreadExecutionState(flags))
-    except Exception:
-        return False
-
-
-class Monitor:
     def __init__(self, root):
         self.root = root
-        root.title("Ascend 机器监控 v0.11.1 · macOS 监控版")
+        root.title("Ascend 机器监控 v0.11.3 · macOS")
         root.minsize(960, 620)
         root.configure(bg="#f3f6fa")
         self.center_window(root, 1280, 840)
+        self._setup_styles(root)
+        self._build_main_window(root)
+        self._build_entry_dialog(root)
+        self._init_runtime_state()
+        self._load_saved_state()
+        self.refresh_group_selector()
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.after(100, self.tick)
+
+    def _setup_styles(self, root):
         style = ttk.Style(root)
         style.theme_use("clam")
-        style.configure(".", font=("PingFang SC", 10))
+        style.configure(".", font=(UI_FONT, 10))
         style.configure("TFrame", background="#f3f6fa")
         style.configure("TLabel", background="#f3f6fa", foreground="#24354b")
         style.configure("TLabelframe", background="#f3f6fa", bordercolor="#cfdbe8")
-        style.configure("TLabelframe.Label", background="#f3f6fa", foreground="#1f3b5c", font=("PingFang SC", 10, "bold"))
+        style.configure("TLabelframe.Label", background="#f3f6fa", foreground="#1f3b5c", font=(UI_FONT, 10, "bold"))
         style.configure("TCheckbutton", background="#f3f6fa", foreground="#24354b")
         style.map("TCheckbutton", background=[("active", "#f3f6fa")])
         style.configure("TRadiobutton", background="#f3f6fa", foreground="#24354b")
         style.map("TRadiobutton", background=[("active", "#f3f6fa")])
         style.configure("TMenubutton", padding=(10, 5), background="#ffffff", borderwidth=1)
-        style.configure("Title.TLabel", font=("PingFang SC", 16, "bold"))
+        style.configure("Title.TLabel", font=(UI_FONT, 16, "bold"))
         style.configure("Summary.TLabel", foreground="#526b85")
         style.configure("TButton", padding=(12, 5), background="#ffffff", borderwidth=1)
         style.configure("Primary.TButton", background="#2463ba", foreground="white")
@@ -108,6 +84,8 @@ class Monitor:
         style.configure("TNotebook", background="#f3f6fa", borderwidth=0)
         style.configure("TNotebook.Tab", padding=(14, 5), background="#e8eef6")
         style.map("TNotebook.Tab", background=[("selected", "#ffffff")])
+
+    def _build_main_window(self, root):
         frame = ttk.Frame(root, padding=(16, 12, 16, 10))
         frame.pack(fill="both", expand=True)
         header = ttk.Frame(frame)
@@ -131,30 +109,44 @@ class Monitor:
         self.group_monitor_hint = ttk.Label(toolbar, text="", foreground="#2463ba")
         self.group_monitor_hint.pack(side="left", padx=(10, 0))
         self.single_buttons = []
-        for title, callback in [("编辑连接", self.edit), ("连接诊断", self.details)]:
-            button = ttk.Button(toolbar, text=title, command=callback, state="disabled")
-            button.pack(side="right", padx=(6, 0))
-            self.single_buttons.append(button)
+        edit_button = ttk.Button(toolbar, text="编辑连接", command=self.edit, state="disabled")
+        edit_button.pack(side="right", padx=(6, 0))
+        self.single_buttons.append(edit_button)
+        self.info_button = ttk.Button(toolbar, text="连接与凭据", command=self.details, state="disabled")
+        self.info_button.pack(side="right", padx=(6, 0))
         self.selected_label = ttk.Label(toolbar, text="右键选中行操作", style="Summary.TLabel")
         self.selected_label.pack(side="right", padx=(0, 8))
+
         menu = tk.Menu(root, tearoff=False)
+        menu.add_command(label=self.TERMINAL_MENU_LABEL, command=self.open_powershell_ssh, state="disabled")
         menu.add_command(label="重新连接", command=self.reconnect_selected)
         menu.add_command(label="设置所属分组…", command=self.set_groups_dialog)
+        menu.add_command(label="管理 / 推送公钥…", command=self.manage_ssh_keys_dialog)
+        menu.add_separator()
+        menu.add_command(label="发送 wall 通知…", command=lambda: self.batch_dialog("wall"))
+        menu.add_command(label="释放 host 页缓存…", command=lambda: self.batch_dialog("cache"))
+        menu.add_separator()
+        menu.add_command(label="结束 NPU 占用进程…", command=lambda: self.batch_dialog("kill"))
+        menu.add_separator()
         menu.add_command(label="移除机器…", command=self.confirm_remove)
         self.operation_popup = menu
         self.action_busy = False
+
+        select_hint = "左键拖动 / Cmd / Shift 多选，Cmd+A 全选" if IS_MACOS else "左键拖动 / Ctrl / Shift 多选，Ctrl+A 全选"
         ttk.Label(
             frame,
-            text="自动刷新 · 10 秒  ｜  仅监控当前所选分组  ｜  右键选中行执行操作  ｜  左键拖动 / Ctrl / Shift 多选，Ctrl+A 全选  ｜  点击表头排序，拖动分隔线调高度",
+            text=f"自动刷新 · 10 秒（长连接保持）  ｜  仅监控当前所选分组  ｜  右键选中行执行操作  ｜  {select_hint}  ｜  点击表头排序，拖动分隔线调高度",
             style="Summary.TLabel",
             anchor="w",
         ).pack(side="bottom", fill="x", pady=(6, 0))
+
         panes = ttk.Panedwindow(frame, orient="vertical")
         panes.pack(fill="both", expand=True)
         fleet = ttk.Frame(panes)
         detail = ttk.Frame(panes, padding=(0, 8, 0, 0))
         panes.add(fleet, weight=1)
         panes.add(detail, weight=1)
+
         self._column_labels = {
             "地址": "地址",
             "分组": "分组",
@@ -169,9 +161,13 @@ class Monitor:
         }
         self.sort_column = "地址"
         self.sort_reverse = False
-        self.table = self.make_table(fleet,
+        self.table = self.make_table(
+            fleet,
             tuple(self._column_labels.keys()),
-            (145, 105, 112, 115, 112, 92, 92, 122, 66, 84), 5, expand=True)
+            (145, 105, 112, 115, 112, 92, 92, 122, 66, 84),
+            5,
+            expand=True,
+        )
         self._update_sort_headings()
         self.table.configure(selectmode="extended")
         self._drag_anchor = None
@@ -187,15 +183,19 @@ class Monitor:
         self.table.bind("<Double-1>", self.open_details)
         self.table.bind("<Control-a>", self.select_all)
         self.table.bind("<Control-A>", self.select_all)
-        if root.tk.call("tk", "windowingsystem") == "aqua":
-            self.table.bind("<Button-2>", self.open_context_menu)
+        if IS_MACOS:
             self.table.bind("<Command-a>", self.select_all)
+            self.table.bind("<Command-A>", self.select_all)
         self.table.bind("<Button-3>", self.open_context_menu)
+        if IS_MACOS:
+            self.table.bind("<Button-2>", self.open_context_menu)
+            self.table.bind("<Control-Button-1>", self.open_context_menu)
         root.bind_all("<MouseWheel>", self._on_mousewheel)
         root.bind_all("<Shift-MouseWheel>", lambda e: self._on_mousewheel(e, horizontal=True))
+
         detail_head = ttk.Frame(detail)
         detail_head.pack(fill="x", pady=(0, 4))
-        self.selection_title = ttk.Label(detail_head, text="选择机器查看资源", font=("PingFang SC", 11, "bold"))
+        self.selection_title = ttk.Label(detail_head, text="选择机器查看资源", font=(UI_FONT, 11, "bold"))
         self.selection_title.pack(side="left", anchor="n")
         self.resource_status = ttk.Label(detail_head, text="", wraplength=900, style="Summary.TLabel")
         self.resource_status.pack(side="left", padx=(14, 0), anchor="n")
@@ -207,67 +207,23 @@ class Monitor:
         raw = ttk.Frame(self.detail_tabs)
         for page, title in [(devices, "NPU 设备"), (processes, "占用进程与目录"), (raw, "原始输出")]:
             self.detail_tabs.add(page, text=title)
-        self.device_table = self.make_table(devices,
+        self.device_table = self.make_table(
+            devices,
             ("NPU", "型号", "状态", "健康", "利用率 %", "显存 MB", "温度 °C", "功耗 W"),
-            (65, 130, 175, 65, 85, 150, 80, 90), 5, expand=True)
-        self.process_details_card = tk.Frame(processes, bg="#cfdbe8", bd=0, padx=1, pady=1)
-        card_inner = tk.Frame(self.process_details_card, bg="#ffffff")
-        card_inner.pack(fill="both", expand=True)
-        card_header = tk.Frame(card_inner, bg="#edf3fb", padx=10, pady=4)
-        card_header.pack(fill="x")
-        self.process_details_title = tk.Label(
-            card_header, text="", bg="#edf3fb", fg="#153f75",
-            font=("PingFang SC", 9, "bold"), anchor="w",
+            (65, 130, 175, 65, 85, 150, 80, 90),
+            5,
+            expand=True,
         )
-        self.process_details_title.pack(side="left", fill="x", expand=True)
-        tk.Button(
-            card_header, text="收起 ✕", command=self.hide_process_details,
-            bg="#edf3fb", fg="#526b85", activebackground="#dce8f8", activeforeground="#153f75",
-            relief="flat", borderwidth=0, cursor="hand2", font=("PingFang SC", 9), padx=6, pady=0,
-        ).pack(side="right")
-        card_body = tk.Frame(card_inner, bg="#ffffff", padx=10, pady=5)
-        card_body.pack(fill="both", expand=True)
-        self.process_details = tk.Text(
-            card_body, height=4, wrap="word",
-            font=("PingFang SC", 9), bg="#ffffff", fg="#1f2937",
-            relief="flat", borderwidth=0, highlightthickness=0,
-            tabs=("82",), spacing1=1, spacing3=2,
-        )
-        self.process_details_scroll = ttk.Scrollbar(card_body, orient="vertical", command=self.process_details.yview)
-
-        def _sync_details_scroll(first, last):
-            self.process_details_scroll.set(first, last)
-            if float(first) <= 0.0 and float(last) >= 1.0:
-                if self.process_details_scroll.winfo_manager():
-                    self.process_details_scroll.pack_forget()
-            elif not self.process_details_scroll.winfo_manager():
-                self.process_details_scroll.pack(side="right", fill="y", before=self.process_details)
-
-        self.process_details.configure(yscrollcommand=_sync_details_scroll, state="disabled")
-        self.process_details.pack(side="left", fill="both", expand=True)
-        self.process_details.tag_configure("lbl", foreground="#526b85", font=("PingFang SC", 9, "bold"), lmargin1=2, lmargin2=82)
-        self.process_details.tag_configure("accent", foreground="#1d4ed8", font=("PingFang SC", 9, "bold"), lmargin1=2, lmargin2=82)
-        self.process_details.tag_configure("val", foreground="#1f2937", font=("PingFang SC", 9), lmargin1=2, lmargin2=82)
-        self.process_details.tag_configure("cont", foreground="#334155", font=("PingFang SC", 9), lmargin1=82, lmargin2=82)
-        self._process_details_visible = False
-
-        self.process_table = self.make_table(processes,
-            ("NPU", "PID", "进程名", "显存 MB", "工作目录"), (60, 85, 160, 90, 500), 4, expand=True)
-        self.process_table_container = self.process_table.master
-        for fixed_col in ("NPU", "PID", "进程名", "显存 MB"):
-            self.process_table.column(fixed_col, stretch=False)
-        self.process_table.column("工作目录", anchor="w", stretch=True)
-        self.process_table.heading("工作目录", anchor="w")
-        self.process_table.bind("<<TreeviewSelect>>", self.show_process)
-        self.process_table.bind("<Button-1>", self._on_process_table_click)
-        self.process_table.bind("<Escape>", lambda _e: self.hide_process_details())
-        self.raw_text = tk.Text(raw, wrap="none", font=("Menlo", 10), bg="#142338", fg="#d8e8fa", height=8)
+        self._build_process_tab(processes)
+        self.raw_text = tk.Text(raw, wrap="none", font=(MONO_FONT, 10), bg="#142338", fg="#d8e8fa", height=8)
         raw_vscroll = ttk.Scrollbar(raw, orient="vertical", command=self.raw_text.yview)
         raw_vscroll.pack(side="right", fill="y")
         raw_scroll = ttk.Scrollbar(raw, orient="horizontal", command=self.raw_text.xview)
         raw_scroll.pack(side="bottom", fill="x")
         self.raw_text.pack(fill="both", expand=True)
         self.raw_text.configure(yscrollcommand=raw_vscroll.set, xscrollcommand=raw_scroll.set, state="disabled")
+
+    def _build_entry_dialog(self, root):
         self.entry_window = tk.Toplevel(root)
         self.entry_window.withdraw()
         self.entry_window.title("机器连接")
@@ -298,10 +254,20 @@ class Monitor:
         self.ssh_key_combo = ttk.Combobox(key_row, textvariable=self.ssh_key_var, width=22)
         self.ssh_key_combo.pack(side="left", fill="x", expand=True)
         ttk.Button(key_row, text="浏览…", command=self._browse_entry_ssh_key).pack(side="left", padx=(6, 0))
+        self.detect_key_btn = ttk.Button(key_row, text="检测可用", command=self._detect_entry_ssh_keys)
+        self.detect_key_btn.pack(side="left", padx=(6, 0))
         self.auto_push_key_var = tk.BooleanVar(value=False)
+        self.auto_push_key_check = ttk.Checkbutton(
+            form,
+            text="首次连接先用密码登录，自动追加公钥到远端（去重、不覆盖他人）",
+            variable=self.auto_push_key_var,
+            state="disabled",
+        )
+        self.auto_push_key_check.grid(row=5, column=1, sticky="w", pady=(0, 2))
+        self.ssh_key_var.trace_add("write", self._on_entry_ssh_key_changed)
         self.entry_key_status = ttk.Label(
             form,
-            text="可选用已授权的本地私钥，留空使用密码",
+            text="留空仅用密码；指定私钥后首次密码登录会自动追加公钥，后续优先免密",
             style="Summary.TLabel",
             wraplength=400,
         )
@@ -321,21 +287,129 @@ class Monitor:
         btn_row.grid(row=11, column=0, columnspan=2, sticky="ew", pady=(10, 8))
         ttk.Button(btn_row, text="取消", command=self.entry_window.withdraw).pack(side="left")
         ttk.Button(btn_row, text="保存并连接", style="Primary.TButton", command=self.add).pack(side="right")
-        ttk.Label(form, text="密码使用macOS 钥匙串加密保存", style="Summary.TLabel").grid(row=12, columnspan=2, pady=(2, 0))
+        cred_hint = (
+            "密码使用当前 Windows 账户加密保存"
+            if IS_WINDOWS
+            else ("密码使用当前 macOS 钥匙串加密保存" if IS_MACOS else "密码使用本地加密密钥保存")
+        )
+        ttk.Label(form, text=cred_hint, style="Summary.TLabel").grid(row=12, columnspan=2, pady=(2, 0))
+
+    def _init_runtime_state(self):
         self.targets = {}
         self.events = queue.Queue()
         self._sleep_prevented = False
         self._last_schedule_notice = ""
+        self._sessions = {}
+        self._sessions_lock = threading.Lock()
         self.sequence = 0
         self.editing = None
         self.defined_groups = []
         self.active_group = storage.ALL_GROUP
         self._group_display_map = {}
+
+    def _session_auth_sig(self, row_like, target, password, known):
+        info = (row_like or {}).get("exclusive") or {}
+        is_locked = bool(info)
+        auto_push = bool((not is_locked) and (row_like or {}).get("auto_push_ssh_key"))
+        pref_key = None if auto_push else ssh_auth.preferred_auth_key_path(row_like)
+        return (target, password, known, is_locked, pref_key, auto_push)
+
+    def _checkout_session(self, ident, auth_sig=None):
+        sessions = getattr(self, "_sessions", None)
+        lock = getattr(self, "_sessions_lock", None)
+        if sessions is None or lock is None:
+            return None
+        with lock:
+            session = sessions.pop(ident, None)
+        if session is None:
+            return None
+        if auth_sig is not None and session.get("auth_sig") != auth_sig:
+            ssh_transport.close_session_pair(session.get("sock"), session.get("transport"))
+            return None
+        if not ssh_transport.is_transport_usable(session.get("transport")):
+            ssh_transport.close_session_pair(session.get("sock"), session.get("transport"))
+            return None
+        return session
+
+    def _checkin_session(self, ident, session, expected_generation=None):
+        if session is None:
+            return False
+        sessions = getattr(self, "_sessions", None)
+        lock = getattr(self, "_sessions_lock", None)
+        targets = getattr(self, "targets", None)
+        if sessions is None or lock is None or targets is None:
+            ssh_transport.close_session_pair(session.get("sock"), session.get("transport"))
+            return False
+        row = targets.get(ident)
+        keep = (
+            row is not None
+            and (expected_generation is None or row.get("generation", 0) == expected_generation)
+            and self.is_in_active_group(row)
+            and not row.get("paused")
+            and not row.get("exclusive_busy")
+            and ssh_transport.is_transport_usable(session.get("transport"))
+            and session.get("auth_sig") == self._session_auth_sig(row, row["target"], row["password"], row.get("key"))
+        )
+        if not keep:
+            ssh_transport.close_session_pair(session.get("sock"), session.get("transport"))
+            return False
+        displaced = None
+        with lock:
+            displaced = sessions.get(ident)
+            sessions[ident] = session
+        if displaced is not None and displaced is not session:
+            ssh_transport.close_session_pair(displaced.get("sock"), displaced.get("transport"))
+        return True
+
+    def _close_session(self, ident):
+        sessions = getattr(self, "_sessions", None)
+        lock = getattr(self, "_sessions_lock", None)
+        if sessions is None or lock is None:
+            return
+        with lock:
+            session = sessions.pop(ident, None)
+        if session is not None:
+            ssh_transport.close_session_pair(session.get("sock"), session.get("transport"))
+
+    def _close_all_sessions(self):
+        sessions = getattr(self, "_sessions", None)
+        lock = getattr(self, "_sessions_lock", None)
+        if sessions is None or lock is None:
+            return
+        with lock:
+            items = list(sessions.values())
+            sessions.clear()
+        for session in items:
+            ssh_transport.close_session_pair(session.get("sock"), session.get("transport"))
+
+    @contextlib.contextmanager
+    def borrow_session(self, ident, keep_on_success=True):
+        row = getattr(self, "targets", {}).get(ident)
+        auth_sig = (
+            self._session_auth_sig(row, row["target"], row["password"], row.get("key"))
+            if row is not None and row.get("key")
+            else None
+        )
+        session = self._checkout_session(ident, auth_sig=auth_sig) if auth_sig is not None else None
+        transport = session["transport"] if session is not None else None
+        ok = False
+        try:
+            yield transport
+            ok = True
+        finally:
+            if session is not None:
+                if ok and keep_on_success and ssh_transport.is_transport_usable(transport):
+                    self._checkin_session(ident, session)
+                else:
+                    ssh_transport.close_session_pair(session.get("sock"), transport)
+
+    def _load_saved_state(self):
         try:
             loaded_rows = storage.load()
         except Exception as exc:
             loaded_rows = []
-            messagebox.showerror("读取保存信息失败", f"无法恢复机器信息，请检查配置文件或 macOS 钥匙串。\n{exc}")
+            account_hint = "Windows 账户" if IS_WINDOWS else ("macOS 钥匙串" if IS_MACOS else "本地加密密钥")
+            messagebox.showerror("读取保存信息失败", f"无法恢复机器信息，请检查配置文件或 {account_hint}。\n{exc}")
         if loaded_rows:
             group_meta = storage.load_groups()
             self.defined_groups = list(group_meta.get("groups", []))
@@ -348,14 +422,18 @@ class Monitor:
             self.active_group = storage.ALL_GROUP
         for row in loaded_rows:
             self.insert(row)
-        self.refresh_group_selector()
-        root.protocol("WM_DELETE_WINDOW", self.on_close)
-        root.after(100, self.tick)
 
     def on_close(self):
+        if getattr(self, "_proc_sash_after_id", None):
+            try:
+                self.root.after_cancel(self._proc_sash_after_id)
+            except tk.TclError:
+                pass
+            self._proc_sash_after_id = None
         if self._sleep_prevented:
             set_prevent_idle_sleep(False)
             self._sleep_prevented = False
+        self._close_all_sessions()
         self.root.destroy()
 
     def center_window(self, window, width, height, parent=None, fit_content=False):
@@ -406,187 +484,6 @@ class Monitor:
         scroll.pack(side="right", fill="y")
         text.pack(side="left", fill="both", expand=True)
         return wrap_frame, text
-
-    def _on_mousewheel(self, event, horizontal=False):
-        delta = getattr(event, "delta", 0)
-        if not delta:
-            return None
-        try:
-            target = event.widget.winfo_containing(event.x_root, event.y_root)
-        except Exception:
-            target = None
-        if target is None:
-            target = event.widget
-        if target is None:
-            return None
-        if isinstance(target, (ttk.Combobox, ttk.Spinbox)) or "popdown" in str(target).lower():
-            return None
-
-        step = -int(delta / 120) if abs(delta) >= 120 else (-1 if delta > 0 else 1)
-        cur = target
-        while cur is not None:
-            if isinstance(cur, (ttk.Combobox, ttk.Spinbox)) or "popdown" in str(cur).lower():
-                return None
-            if isinstance(cur, (ttk.Treeview, tk.Listbox, tk.Text, tk.Canvas)):
-                try:
-                    if horizontal:
-                        first, last = cur.xview()
-                        if last - first < 0.9999:
-                            cur.xview_scroll(step * 3, "units")
-                            return "break"
-                    else:
-                        if isinstance(cur, tk.Canvas) and not cur.cget("scrollregion"):
-                            pass
-                        else:
-                            first, last = cur.yview()
-                            if last - first < 0.9999:
-                                units = step * (2 if isinstance(cur, tk.Canvas) else 3)
-                                cur.yview_scroll(units, "units")
-                                return "break"
-                except tk.TclError:
-                    pass
-            if isinstance(cur, (tk.Tk, tk.Toplevel)):
-                break
-            cur = getattr(cur, "master", None)
-        return None
-
-    def _on_table_b1_press(self, event):
-        self._drag_anchor = None
-        self._drag_from_empty = False
-        self._drag_active = False
-        self._drag_ctrl = False
-        self._drag_base_selection = ()
-        region = self.table.identify_region(event.x, event.y)
-        if region in ("heading", "separator"):
-            return None
-        if event.state & 0x0001:
-            return None
-        row_id = self.table.identify_row(event.y)
-        self._drag_start_y = event.y
-        self._drag_ctrl = bool(event.state & 0x0004)
-        self._drag_base_selection = tuple(self.table.selection()) if self._drag_ctrl else ()
-        if region in ("cell", "tree") and row_id:
-            self._drag_anchor = row_id
-            return None
-        # Clicked empty space inside the table body: clear selection (unless Ctrl held) and allow drag-select from here.
-        self._drag_from_empty = True
-        if not self._drag_ctrl and self.table.selection():
-            self.table.selection_remove(*self.table.selection())
-            self.table.focus("")
-            self.render()
-        return "break"
-
-    def _rows_overlapping_band(self, y_lo, y_hi):
-        overlapping = []
-        for cid in self.table.get_children():
-            box = self.table.bbox(cid)
-            if not box:
-                continue
-            row_top = box[1]
-            row_bottom = box[1] + box[3]
-            if row_bottom >= y_lo and row_top <= y_hi:
-                overlapping.append(cid)
-        return overlapping
-
-    def _on_table_b1_drag(self, event):
-        if not self._drag_anchor and not self._drag_from_empty:
-            return None
-        children = self.table.get_children()
-        if not children:
-            return None
-
-        if self._drag_from_empty:
-            if abs(event.y - self._drag_start_y) < 4 and not self._drag_active:
-                return "break"
-            self._drag_active = True
-            row_id = self.table.identify_row(event.y)
-            y_lo = min(self._drag_start_y, event.y)
-            y_hi = max(self._drag_start_y, event.y)
-            overlapping = self._rows_overlapping_band(y_lo, y_hi)
-            if self._drag_anchor is None:
-                if overlapping:
-                    self._drag_anchor = overlapping[-1] if event.y <= self._drag_start_y else overlapping[0]
-                elif row_id:
-                    self._drag_anchor = row_id
-            if not row_id:
-                height = self.table.winfo_height()
-                if event.y < 28:
-                    self.table.yview_scroll(-1, "units")
-                    row_id = self.table.identify_row(30) or children[0]
-                elif height > 0 and event.y >= height - 4 and self._drag_anchor is not None and event.y > self._drag_start_y:
-                    self.table.yview_scroll(1, "units")
-                    row_id = self.table.identify_row(max(30, height - 10)) or children[-1]
-                elif not overlapping:
-                    if tuple(self.table.selection()) != self._drag_base_selection:
-                        self.table.selection_set(self._drag_base_selection)
-                    return "break"
-                else:
-                    row_id = overlapping[0] if event.y <= self._drag_start_y else overlapping[-1]
-            if not self._drag_anchor or self._drag_anchor not in children or not row_id or row_id not in children:
-                return "break"
-        else:
-            if self._drag_anchor not in children:
-                return None
-            row_id = self.table.identify_row(event.y)
-            if not row_id:
-                height = self.table.winfo_height()
-                if event.y < 28:
-                    self.table.yview_scroll(-1, "units")
-                    row_id = self.table.identify_row(30) or children[0]
-                elif height > 0 and event.y >= height - 4:
-                    self.table.yview_scroll(1, "units")
-                    row_id = self.table.identify_row(max(30, height - 10)) or children[-1]
-                else:
-                    return "break" if self._drag_active else None
-            if not self._drag_active:
-                if row_id == self._drag_anchor and abs(event.y - self._drag_start_y) < 6:
-                    return None
-                self._drag_active = True
-
-        anchor_idx = children.index(self._drag_anchor)
-        target_idx = children.index(row_id)
-        lo, hi = (anchor_idx, target_idx) if anchor_idx <= target_idx else (target_idx, anchor_idx)
-        dragged = list(children[lo : hi + 1])
-        if self._drag_ctrl:
-            merged = list(self._drag_base_selection)
-            seen = set(merged)
-            for item in dragged:
-                if item not in seen:
-                    seen.add(item)
-                    merged.append(item)
-            new_selection = tuple(merged)
-        else:
-            new_selection = tuple(dragged)
-        if tuple(self.table.selection()) != new_selection:
-            self.table.selection_set(new_selection)
-        self.table.focus(row_id)
-        self.table.see(row_id)
-        return "break"
-
-    def _on_table_b1_release(self, event):
-        self._drag_anchor = None
-        self._drag_from_empty = False
-        self._drag_active = False
-        self._drag_ctrl = False
-        self._drag_base_selection = ()
-        return None
-
-    def open_context_menu(self, event):
-        row_id = self.table.identify_row(event.y)
-        if not row_id:
-            return
-        if row_id not in self.table.selection():
-            self.table.selection_set(row_id)
-            self.table.focus(row_id)
-            self.render()
-        try:
-            self.operation_popup.tk_popup(event.x_root, event.y_root)
-        finally:
-            self.operation_popup.grab_release()
-
-    def select_all(self, event=None):
-        self.table.selection_set(self.table.get_children())
-        return "break"
 
     def all_group_names(self):
         names = list(self.defined_groups)
@@ -785,6 +682,7 @@ class Monitor:
                     row["due"] = 0
             else:
                 row["due"] = float("inf")
+                self._close_session(ident)
         self.persist_groups()
         self.rebuild_table(keep_selection=True)
 
@@ -818,281 +716,6 @@ class Monitor:
         self.refresh_group_selector()
         self.render()
 
-    def _refresh_entry_group_chips(self):
-        for child in self.entry_group_chips.winfo_children():
-            child.destroy()
-        names = self.all_group_names()
-        if not names:
-            return
-        ttk.Label(self.entry_group_chips, text="快速切换已有分组：", style="Summary.TLabel").pack(anchor="w", pady=(0, 4))
-        chips_wrap = ttk.Frame(self.entry_group_chips)
-        chips_wrap.pack(fill="x")
-        current = set(storage.normalize_groups(self.groups_entry.get()))
-        for idx, name in enumerate(names):
-            var = tk.BooleanVar(value=name in current)
-
-            def toggle(group_name=name, state_var=var):
-                selected = storage.normalize_groups(self.groups_entry.get())
-                if state_var.get():
-                    if group_name not in selected:
-                        selected.append(group_name)
-                else:
-                    selected = [item for item in selected if item != group_name]
-                self.groups_entry.delete(0, tk.END)
-                self.groups_entry.insert(0, ", ".join(selected))
-
-            chk = ttk.Checkbutton(chips_wrap, text=name, variable=var, command=toggle)
-            chk.grid(row=idx // 4, column=idx % 4, sticky="w", padx=(0, 10), pady=2)
-
-    def set_groups_dialog(self):
-        selected = self.table.selection()
-        if not selected:
-            messagebox.showinfo("选择机器", "请先选择一台或多台机器。")
-            return
-        dialog = self.make_dialog("设置所属分组", 580, 500, min_w=500, min_h=420)
-        container = ttk.Frame(dialog, padding=16)
-        container.pack(fill="both", expand=True)
-
-        ttk.Label(container, text=f"已选机器 · {len(selected)} 台", font=("PingFang SC", 12, "bold")).pack(anchor="w")
-        preview = ", ".join(f"{self.targets[ident]['target'][0]}:{self.targets[ident]['target'][1]}" for ident in selected[:5])
-        if len(selected) > 5:
-            preview += f" 等共 {len(selected)} 台"
-        ttk.Label(container, text=preview, style="Summary.TLabel", wraplength=520).pack(anchor="w", pady=(2, 10))
-
-        mode_var = tk.StringVar(value="replace" if len(selected) == 1 else "add")
-        mode_frame = ttk.LabelFrame(container, text="应用方式", padding=8)
-        mode_frame.pack(fill="x", pady=(0, 10))
-        ttk.Radiobutton(mode_frame, text="设为勾选的分组（覆盖原分组）", variable=mode_var, value="replace").pack(anchor="w")
-        ttk.Radiobutton(mode_frame, text="添加到勾选的分组（保留原有其他分组）", variable=mode_var, value="add").pack(anchor="w")
-        ttk.Radiobutton(mode_frame, text="从勾选的分组中移除", variable=mode_var, value="remove").pack(anchor="w")
-
-        add_frame = ttk.Frame(container)
-        add_frame.pack(fill="x", pady=(0, 8))
-        ttk.Label(add_frame, text="新建分组：").pack(side="left")
-        new_group_var = tk.StringVar()
-        new_group_entry = ttk.Entry(add_frame, textvariable=new_group_var)
-        new_group_entry.pack(side="left", fill="x", expand=True, padx=(6, 6))
-
-        bottom = ttk.Frame(container)
-        bottom.pack(side="bottom", fill="x", pady=(10, 0))
-        ttk.Button(bottom, text="取消", command=dialog.destroy).pack(side="right", padx=(8, 0))
-
-        list_frame = ttk.LabelFrame(container, text="选择分组（每台机器可同时属于多个组）", padding=8)
-        list_frame.pack(fill="both", expand=True)
-
-        canvas = tk.Canvas(list_frame, bg="#f3f6fa", highlightthickness=0, height=150, yscrollincrement=20)
-        scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=canvas.yview)
-        checks_holder = ttk.Frame(canvas)
-        checks_holder.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.create_window((0, 0), window=checks_holder, anchor="nw")
-        canvas.configure(yscrollcommand=scrollbar.set)
-        scrollbar.pack(side="right", fill="y")
-        canvas.pack(side="left", fill="both", expand=True)
-
-        group_vars = {}
-        known_groups = list(self.all_group_names())
-
-        def render_checks():
-            for child in checks_holder.winfo_children():
-                child.destroy()
-            if not known_groups:
-                ttk.Label(checks_holder, text="暂无自定义分组，可在上方输入新组名并点击「添加」。", style="Summary.TLabel").pack(anchor="w", pady=6)
-                return
-            for name in known_groups:
-                if name not in group_vars:
-                    member_count = sum(name in self.targets[ident].get("groups", ()) for ident in selected)
-                    initial = (member_count == len(selected)) if len(selected) == 1 else False
-                    group_vars[name] = tk.BooleanVar(value=initial)
-                member_count = sum(name in self.targets[ident].get("groups", ()) for ident in selected)
-                suffix = f"  （当前选中已有 {member_count}/{len(selected)} 台在此组）" if len(selected) > 1 and member_count else ""
-                ttk.Checkbutton(checks_holder, text=name + suffix, variable=group_vars[name]).pack(anchor="w", pady=2)
-
-        def create_inline_group(_event=None):
-            raw = new_group_var.get().strip()
-            if not raw:
-                return
-            if raw in storage.RESERVED_GROUPS:
-                messagebox.showerror("分组名无效", f"「{raw}」为系统保留名称，请换一个名称。", parent=dialog)
-                return
-            added = storage.normalize_groups(raw)
-            if not added:
-                messagebox.showerror("分组名无效", "请输入有效的分组名称。", parent=dialog)
-                return
-            for name in added:
-                if name not in known_groups:
-                    known_groups.append(name)
-                group_vars[name] = tk.BooleanVar(value=True)
-            known_groups.sort(key=storage.group_sort_key)
-            new_group_var.set("")
-            render_checks()
-
-        ttk.Button(add_frame, text="添加", command=create_inline_group).pack(side="right")
-        new_group_entry.bind("<Return>", create_inline_group)
-        render_checks()
-
-        def apply_groups():
-            if new_group_var.get().strip():
-                create_inline_group()
-            chosen = [name for name in known_groups if group_vars.get(name) and group_vars[name].get()]
-            mode = mode_var.get()
-            for name in known_groups:
-                if name not in self.defined_groups:
-                    self.defined_groups.append(name)
-            for ident in selected:
-                row = self.targets.get(ident)
-                if row is None:
-                    continue
-                current = list(row.get("groups", ()))
-                if mode == "replace":
-                    updated = list(chosen)
-                elif mode == "add":
-                    updated = storage.normalize_groups(current + chosen)
-                else:
-                    remove_set = set(chosen)
-                    updated = [g for g in current if g not in remove_set]
-                row["groups"] = updated
-                if self.is_in_active_group(row):
-                    if not row["paused"] and not row["in_flight"] and not row.get("exclusive_busy"):
-                        row["due"] = min(row.get("due", 0), 0)
-                else:
-                    row["due"] = float("inf")
-            self.persist()
-            self.persist_groups()
-            self.rebuild_table(keep_selection=True)
-            dialog.destroy()
-
-        ttk.Button(bottom, text="保存分组", style="Primary.TButton", command=apply_groups).pack(side="right")
-        dialog.bind("<Escape>", lambda _e: dialog.destroy())
-        self.show_dialog(dialog, 580, 500)
-
-    def manage_groups_dialog(self):
-        dialog = self.make_dialog("管理分组", 520, 460, min_w=460, min_h=380)
-        container = ttk.Frame(dialog, padding=16)
-        container.pack(fill="both", expand=True)
-
-        ttk.Label(container, text="自定义分组管理", font=("PingFang SC", 12, "bold")).pack(anchor="w")
-        ttk.Label(container, text="每台机器可属于多个分组；主页切换分组时仅监控当前分组内的机器。", style="Summary.TLabel").pack(anchor="w", pady=(2, 10))
-
-        create_row = ttk.Frame(container)
-        create_row.pack(fill="x", pady=(0, 10))
-        ttk.Label(create_row, text="新建分组：").pack(side="left")
-        name_var = tk.StringVar()
-        name_entry = ttk.Entry(create_row, textvariable=name_var)
-        name_entry.pack(side="left", fill="x", expand=True, padx=(6, 6))
-
-        bottom = ttk.Frame(container)
-        bottom.pack(side="bottom", fill="x", pady=(10, 0))
-        ttk.Button(bottom, text="关闭", command=dialog.destroy).pack(side="right")
-
-        action_row = ttk.Frame(container)
-        action_row.pack(side="bottom", fill="x", pady=(8, 0))
-
-        list_wrap = ttk.Frame(container)
-        list_wrap.pack(fill="both", expand=True)
-        listbox = tk.Listbox(list_wrap, font=("PingFang SC", 10), activestyle="none",
-                             selectbackground="#dbeafe", selectforeground="#153f75", relief="solid", borderwidth=1)
-        scroll = ttk.Scrollbar(list_wrap, orient="vertical", command=listbox.yview)
-        listbox.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
-        listbox.pack(side="left", fill="both", expand=True)
-
-        displayed_groups = []
-
-        def refresh_list():
-            displayed_groups[:] = self.all_group_names()
-            listbox.delete(0, tk.END)
-            for name in displayed_groups:
-                count = sum(name in row.get("groups", ()) for row in self.targets.values())
-                marker = "  [当前监控]" if name == self.active_group else ""
-                listbox.insert(tk.END, f"{name}  （{count} 台机器）{marker}")
-
-        def add_group(_event=None):
-            raw = name_var.get().strip()
-            if not raw:
-                return
-            if raw in storage.RESERVED_GROUPS:
-                messagebox.showerror("分组名无效", f"「{raw}」为系统保留名称。", parent=dialog)
-                return
-            names = storage.normalize_groups(raw)
-            if not names:
-                messagebox.showerror("分组名无效", "请输入有效的分组名称。", parent=dialog)
-                return
-            for name in names:
-                if name not in self.defined_groups:
-                    self.defined_groups.append(name)
-            name_var.set("")
-            self.persist_groups()
-            self.refresh_group_selector()
-            refresh_list()
-
-        def rename_group():
-            sel = listbox.curselection()
-            if not sel:
-                messagebox.showinfo("选择分组", "请先在列表中选择一个分组。", parent=dialog)
-                return
-            old_name = displayed_groups[sel[0]]
-            new_raw = name_var.get().strip()
-            if not new_raw:
-                name_var.set(old_name)
-                name_entry.focus_set()
-                name_entry.select_range(0, tk.END)
-                messagebox.showinfo("输入新名称", "请在上方「新建分组」输入框修改为新名称后，再点击「重命名」。", parent=dialog)
-                return
-            if new_raw in storage.RESERVED_GROUPS:
-                messagebox.showerror("名称无效", f"「{new_raw}」为系统保留名称。", parent=dialog)
-                return
-            parsed = storage.normalize_groups(new_raw)
-            if len(parsed) != 1:
-                messagebox.showerror("名称无效", "重命名仅支持单个分组名，且不能包含逗号等分隔符。", parent=dialog)
-                return
-            new_name = parsed[0]
-            if new_name == old_name:
-                return
-            if new_name in self.all_group_names():
-                messagebox.showerror("名称已存在", f"分组「{new_name}」已存在。", parent=dialog)
-                return
-            self.defined_groups = [new_name if g == old_name else g for g in self.defined_groups]
-            for row in self.targets.values():
-                if old_name in row.get("groups", ()):
-                    row["groups"] = storage.normalize_groups([new_name if g == old_name else g for g in row["groups"]])
-            if self.active_group == old_name:
-                self.active_group = new_name
-            name_var.set("")
-            self.persist()
-            self.persist_groups()
-            self.rebuild_table(keep_selection=True)
-            refresh_list()
-
-        def delete_group():
-            sel = listbox.curselection()
-            if not sel:
-                messagebox.showinfo("选择分组", "请先在列表中选择一个分组。", parent=dialog)
-                return
-            target_name = displayed_groups[sel[0]]
-            if not messagebox.askyesno("删除分组", f"删除分组「{target_name}」？\n仅移除该分组标签，不会删除机器本身。", parent=dialog):
-                return
-            self.defined_groups = [g for g in self.defined_groups if g != target_name]
-            for row in self.targets.values():
-                if target_name in row.get("groups", ()):
-                    row["groups"] = [g for g in row["groups"] if g != target_name]
-            if self.active_group == target_name:
-                self.active_group = storage.ALL_GROUP
-                for row in self.targets.values():
-                    if not row["paused"] and not row["in_flight"] and not row.get("exclusive_busy"):
-                        row["due"] = 0
-            self.persist()
-            self.persist_groups()
-            self.rebuild_table(keep_selection=True)
-            refresh_list()
-
-        ttk.Button(create_row, text="新建", style="Primary.TButton", command=add_group).pack(side="right")
-        name_entry.bind("<Return>", add_group)
-        ttk.Button(action_row, text="重命名选中分组", command=rename_group).pack(side="left")
-        ttk.Button(action_row, text="删除选中分组", command=delete_group).pack(side="left", padx=(8, 0))
-        refresh_list()
-        dialog.bind("<Escape>", lambda _e: dialog.destroy())
-        self.show_dialog(dialog, 520, 460)
-
     def reconnect_selected(self):
         selected = self.table.selection()
         if not selected:
@@ -1108,6 +731,7 @@ class Monitor:
                 busy_skipped += 1
                 continue
             # Supersede any slow or hung in-flight probe so reconnect reacts immediately.
+            self._close_session(ident)
             row["generation"] = row.get("generation", 0) + 1
             row["in_flight"] = False
             row["paused"] = False
@@ -1137,49 +761,75 @@ class Monitor:
         if messagebox.askyesno("移除机器", prompt):
             self.remove()
 
+    def _copy_to_clipboard(self, text, parent=None, button=None, original_label=None):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.root.update_idletasks()
+        if button is not None:
+            label = original_label or button.cget("text")
+            button.configure(text="已复制 ✓")
+            owner = parent or self.root
+            owner.after(1600, lambda: button.winfo_exists() and button.configure(text=label))
+        else:
+            messagebox.showinfo("已复制", "已复制到剪贴板。", parent=parent or self.root)
+
+    def _open_directory(self, path, parent=None):
+        try:
+            platform_utils.open_directory(path)
+        except Exception as exc:
+            messagebox.showerror("无法打开目录", f"{path}\n{exc}", parent=parent or self.root)
+
     def row_ssh_key_path(self, row, require_exists=False):
         if require_exists:
-            return ssh_auth.preferred_auth_key_path(row)
+            return ssh_transport.preferred_auth_key_path(row)
+        info = (row or {}).get("exclusive") or {}
+        if info:
+            for field in ("temp_key_path", "auth_key_path"):
+                candidate = info.get(field)
+                if candidate:
+                    return candidate
+            return None
         configured = str((row or {}).get("ssh_key_path") or "").strip()
         return configured or None
 
     def _format_ssh_command(self, target, key_path=None):
-        ip, port, user = target
-        parts = ["ssh"]
-        if key_path:
-            parts.extend(["-i", f'"{key_path}"'])
-        if port != 22:
-            parts.extend(["-p", str(port)])
-        parts.append(f"{user}@{ip}")
-        return " ".join(parts)
+        return platform_utils.format_ssh_command(target, key_path=key_path)
 
-    def make_table(self, parent, columns, widths, height, expand=False):
-        container = ttk.Frame(parent)
-        container.pack(fill="both", expand=expand)
-        table = ttk.Treeview(container, columns=columns, show="headings", height=height, selectmode="browse")
-        for name, width in zip(columns, widths):
-            table.heading(name, text=name, anchor="center")
-            table.column(name, width=width, minwidth=45, anchor="center")
-        scroll = ttk.Scrollbar(container, command=table.yview)
-        table.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
-        horizontal = ttk.Scrollbar(container, orient="horizontal", command=table.xview)
+    def build_powershell_ssh_command(self, row):
+        return platform_utils.build_powershell_ssh_command(
+            row["target"], key_path=self.row_ssh_key_path(row, require_exists=True)
+        )
 
-        def _sync_hscroll(first, last):
-            horizontal.set(first, last)
-            if float(first) <= 0.0 and float(last) >= 1.0:
-                if horizontal.winfo_manager():
-                    horizontal.pack_forget()
-            elif not horizontal.winfo_manager():
-                horizontal.pack(side="bottom", fill="x", before=table)
+    def build_terminal_ssh_command(self, row):
+        return platform_utils.build_terminal_ssh_command(
+            row["target"], key_path=self.row_ssh_key_path(row, require_exists=True)
+        )
 
-        table.configure(xscrollcommand=_sync_hscroll)
-        table.pack(fill="both", expand=True)
-        table.tag_configure("busy", foreground="#c2410c", background="#fff7ed", font=("PingFang SC", 10, "bold"))
-        table.tag_configure("error", foreground="#b91c1c", background="#fef2f2", font=("PingFang SC", 10, "bold"))
-        table.tag_configure("ok", foreground="#147861")
-        table.tag_configure("unknown", foreground="#5b6b7d")
-        return table
+    def open_powershell_ssh(self):
+        selected = self.table.selection()
+        term_name = "PowerShell" if IS_WINDOWS else "终端"
+        if len(selected) != 1:
+            messagebox.showinfo("选择一台机器", f"请先选择一台机器，再打开 {term_name} 登录。")
+            return
+        row = self.targets.get(selected[0])
+        if row is None:
+            return
+        if IS_WINDOWS:
+            cmd = self.build_powershell_ssh_command(row)
+            try:
+                subprocess.Popen(cmd, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+            except OSError as exc:
+                messagebox.showerror("启动 PowerShell 失败", f"无法打开 PowerShell 执行 SSH 登录：\n{exc}")
+        elif IS_MACOS:
+            cmd = self.build_terminal_ssh_command(row)
+            try:
+                subprocess.Popen(cmd)
+            except OSError as exc:
+                messagebox.showerror("启动终端失败", f"无法打开 macOS 终端执行 SSH 登录：\n{exc}")
+        else:
+            ssh_text = self._format_ssh_command(row["target"], self.row_ssh_key_path(row, require_exists=True))
+            self._copy_to_clipboard(ssh_text)
+            messagebox.showinfo("SSH 登录命令已复制", f"已在剪贴板复制以下登录命令，请在终端中粘贴执行：\n\n{ssh_text}")
 
     def open_details(self, event=None):
         if self.table.selection():
@@ -1231,10 +881,22 @@ class Monitor:
         self.selected_label.configure(
             text=f"已选 {len(names)} 台（右键操作）" if names else "右键选中行操作"
         )
+        has_unlocked = any(not bool(self.targets[ident].get("exclusive")) for ident in selected)
+        for label, enabled in (
+            (self.TERMINAL_MENU_LABEL, len(names) == 1),
+            ("管理 / 推送公钥…", has_unlocked),
+        ):
+            target_state = "normal" if enabled else "disabled"
+            if str(self.operation_popup.entrycget(label, "state")) != target_state:
+                self.operation_popup.entryconfigure(label, state=target_state)
+        can_edit = len(names) == 1 and not bool(self.targets[selected[0]].get("exclusive"))
         for button in self.single_buttons:
-            target_state = "normal" if len(names) == 1 else "disabled"
+            target_state = "normal" if can_edit else "disabled"
             if str(button.cget("state")) != target_state:
                 button.configure(state=target_state)
+        info_state = "normal" if len(names) >= 1 else "disabled"
+        if str(self.info_button.cget("state")) != info_state:
+            self.info_button.configure(state=info_state)
         self.refresh_overview()
         if not selected:
             self.active_machine = None
@@ -1270,49 +932,6 @@ class Monitor:
                     break
         if not matched_proc:
             self.hide_process_details(clear_selection=False)
-
-    def _on_process_table_click(self, event):
-        if self.process_table.identify_region(event.x, event.y) == "nothing" or not self.process_table.identify_row(event.y):
-            self.hide_process_details()
-
-    def hide_process_details(self, clear_selection=True):
-        if clear_selection and self.process_table.selection():
-            self.process_table.selection_remove(*self.process_table.selection())
-        if self._process_details_visible:
-            self.process_details_card.pack_forget()
-            self._process_details_visible = False
-
-    def show_process(self, event=None):
-        machine = self.table.selection()
-        selected = self.process_table.selection()
-        if not (machine and selected):
-            self.hide_process_details(clear_selection=False)
-            return
-        processes = (self.targets.get(self.active_machine) or {}).get("resources", {}).get("processes", [])
-        idx = int(selected[0])
-        if not 0 <= idx < len(processes):
-            self.hide_process_details(clear_selection=False)
-            return
-        process = processes[idx]
-        self.process_details_title.configure(text=npu.format_process_detail_header(process))
-        rows = npu.format_process_detail_rows(process)
-        line_count = 0
-        self.process_details.configure(state="normal")
-        self.process_details.delete("1.0", tk.END)
-        for row_idx, (label, value, style) in enumerate(rows):
-            if row_idx > 0:
-                self.process_details.insert("end", "\n")
-            val_lines = value.splitlines() or ["—"]
-            self.process_details.insert("end", f"{label}\t", "lbl")
-            self.process_details.insert("end", val_lines[0], style)
-            line_count += 1
-            for extra in val_lines[1:]:
-                self.process_details.insert("end", "\n" + extra, "cont")
-                line_count += 1
-        self.process_details.configure(height=min(max(line_count, 2), 6), state="disabled")
-        if not self._process_details_visible:
-            self.process_details_card.pack(side="bottom", fill="x", pady=(6, 0), before=self.process_table_container)
-            self._process_details_visible = True
 
     def persist(self):
         try:
@@ -1365,61 +984,6 @@ class Monitor:
         self.refresh_group_selector()
         self.render()
 
-    NO_SSH_KEY_LABEL = "（不使用，仅密码登录）"
-
-    def _refresh_entry_ssh_key_options(self, current_path=""):
-        mapping = {self.NO_SSH_KEY_LABEL: ""}
-        options = [self.NO_SSH_KEY_LABEL]
-        selected_label = self.NO_SSH_KEY_LABEL
-        cleaned_current = str(current_path or "").strip()
-        norm_current = os.path.normcase(os.path.abspath(cleaned_current)) if cleaned_current else ""
-
-        for item in ssh_keys.list_local_keys():
-            priv = item.get("private_key_path")
-            if not priv:
-                continue
-            status = "带口令" if item.get("encrypted") else "可用"
-            label = f"{item['name']}  ({status})  —  {priv}"
-            mapping[label] = priv
-            options.append(label)
-            if norm_current and os.path.normcase(os.path.abspath(priv)) == norm_current:
-                selected_label = label
-
-        if cleaned_current and selected_label == self.NO_SSH_KEY_LABEL:
-            options.append(cleaned_current)
-            selected_label = cleaned_current
-
-        self._entry_key_display_map = mapping
-        self.ssh_key_combo.configure(values=options)
-        self.ssh_key_var.set(selected_label)
-
-    def _resolve_entry_ssh_key_path(self):
-        raw = (self.ssh_key_var.get() or "").strip()
-        if not raw or raw == self.NO_SSH_KEY_LABEL:
-            return ""
-        if raw in self._entry_key_display_map:
-            return self._entry_key_display_map[raw]
-        return raw
-
-    def _browse_entry_ssh_key(self):
-        initial_dir = str(ssh_keys.default_ssh_dir()) if ssh_keys.default_ssh_dir().is_dir() else str(Path.home())
-        chosen = filedialog.askopenfilename(
-            parent=self.entry_window,
-            title="选择本地 SSH 私钥文件",
-            initialdir=initial_dir,
-        )
-        if not chosen:
-            return
-        check = ssh_keys.validate_private_key_file(chosen)
-        if not check.get("ok"):
-            messagebox.showerror("私钥不可用", check.get("error", "无法加载所选私钥"), parent=self.entry_window)
-            return
-        self.ssh_key_var.set(chosen)
-        self.entry_key_status.configure(
-            text=f"已选择私钥（{check['key_type']} {check['fingerprint'][:22]}…）",
-            foreground="#147861",
-        )
-
     def new_machine(self):
         self.editing = None
         for entry, value in zip(self.fields, ("", "22", "root", "")):
@@ -1433,8 +997,9 @@ class Monitor:
             self.auto_push_key_var.set(False)
         finally:
             self._entry_suppress_auto_check = False
+        self._on_entry_ssh_key_changed()
         self.entry_key_status.configure(
-            text="可选用已授权的本地私钥，留空使用密码",
+            text="留空仅用密码；指定私钥后首次密码登录会自动追加公钥，后续优先免密",
             foreground="#526b85",
         )
         self.groups_entry.delete(0, tk.END)
@@ -1451,51 +1016,32 @@ class Monitor:
         if len(self.table.selection()) != 1:
             messagebox.showinfo("选择一台机器", "请在概览中选择一台机器进行编辑。")
             return
-        self.editing = self.table.selection()[0]
-        row = self.targets[self.editing]
+        ident = self.table.selection()[0]
+        row = self.targets[ident]
+        self.editing = ident
         for field, value in zip(self.fields, (*row["target"], row["password"])):
             field.delete(0, tk.END)
             field.insert(0, value)
-        self._entry_is_locked = bool(row.get("exclusive"))
+        self._entry_is_locked = False
         self._entry_suppress_auto_check = True
         try:
             self._refresh_entry_ssh_key_options(row.get("ssh_key_path", ""))
+            self.auto_push_key_var.set(bool(row.get("auto_push_ssh_key", False)))
         finally:
             self._entry_suppress_auto_check = False
+        self._on_entry_ssh_key_changed()
         self.entry_key_status.configure(
-            text="可选用已授权的本地私钥，留空使用密码",
+            text="留空仅用密码；指定私钥后首次密码登录会自动追加公钥，后续优先免密",
             foreground="#526b85",
         )
         self.groups_entry.delete(0, tk.END)
         self.groups_entry.insert(0, ", ".join(row.get("groups", ())))
+        self.edit_lock_hint.configure(text="")
         self._refresh_entry_group_chips()
         self.center_window(self.entry_window, 560, 500, parent=self.root, fit_content=True)
         self.entry_window.deiconify()
         self.entry_window.lift()
         self.fields[0].focus_set()
-
-    def details(self):
-        if not self.table.selection():
-            return
-        row = self.targets[self.table.selection()[0]]
-        lines = [row.get("connection_status", "等待连接")]
-        auth_method = row.get("last_auth_method")
-        if auth_method == "publickey":
-            lines.append("\n最近登录认证：SSH 私钥免密登录")
-        elif auth_method == "password":
-            lines.append("\n最近登录认证：密码登录")
-        cfg_key = row.get("ssh_key_path", "")
-        if cfg_key:
-            exists_note = "" if os.path.isfile(cfg_key) else "（文件不存在，当前回退密码登录）"
-            lines.append(f"配置私钥：{cfg_key}{exists_note}")
-            if row.get("key_status_note"):
-                lines.append(f"公钥状态：{row['key_status_note']}")
-            elif row.get("ssh_key_rejected"):
-                lines.append("公钥状态：远端未接受该私钥，已回退密码登录")
-        else:
-            lines.append("认证配置：仅密码登录（未绑定本地私钥）")
-        lines.append(f"登录命令：{self._format_ssh_command(row['target'], self.row_ssh_key_path(row, require_exists=True))}")
-        messagebox.showinfo("连接诊断", "\n".join(lines))
 
     def add(self):
         ip, port, user, password = [e.get() for e in self.fields]
@@ -1524,9 +1070,12 @@ class Monitor:
         key = None
         preserved_exclusive = None
         if ident in self.targets:
+            self._close_session(ident)
             old = self.targets.pop(ident)
             if old["target"][:2] == target[:2]:
                 key = old["key"]
+            if old["target"][0] == target[0] and old["target"][2] == target[2]:
+                preserved_exclusive = old.get("exclusive")
             if self.table.exists(ident):
                 self.table.delete(ident)
         self.editing = None
@@ -1547,6 +1096,7 @@ class Monitor:
 
     def remove(self):
         for ident in self.table.selection():
+            self._close_session(ident)
             self.targets.pop(ident, None)
             if self.table.exists(ident):
                 self.table.delete(ident)
@@ -1563,9 +1113,60 @@ class Monitor:
         probe_row = dict(elevation) if elevation is not None else None
         was_key_rejected = bool((elevation or {}).get("ssh_key_rejected"))
         probe_meta = {}
+        use_pool = hasattr(self, "_sessions") and hasattr(self, "_sessions_lock") and known is not None
+        auth_sig = self._session_auth_sig(probe_row, target, password, known) if use_pool else None
+
+        def collect_on(transport, reused=False):
+            nonlocal resources, resource_status
+            try:
+                resources = npu.collect(transport, elevation=probe_row)
+                resource_status = resources["warning"] or f"采集成功 · {len(resources['devices'])} 个设备单元 · {len(resources['processes'])} 条占用记录"
+                return "ok"
+            except npu.SudoError as exc:
+                resource_status = f"NPU 采集权限不足（SSH 已连接）：{exc}"
+                return "keep"
+            except TimeoutError as exc:
+                resource_status = f"NPU 采集超时（SSH 已连接）：{exc}"
+                if ssh_transport.is_transport_usable(transport) and (probe_row or {}).get("npu_timeouts", 0) < 2:
+                    return "keep"
+                return "drop"
+            except Exception as exc:
+                if reused and ssh_transport.is_dead_transport_error(exc, transport):
+                    return "reconnect"
+                resource_status = f"NPU 采集失败（SSH 已连接）：{exc}"
+                return "keep" if ssh_transport.is_transport_usable(transport) else "drop"
+
         try:
-            with socket.create_connection((ip, port), timeout=8) as sock:
-                with paramiko.Transport(sock) as transport:
+            reused_handled = False
+            if use_pool:
+                cached = self._checkout_session(ident, auth_sig=auth_sig)
+                if cached is not None:
+                    cached_transport = cached["transport"]
+                    outcome = collect_on(cached_transport, reused=True)
+                    if outcome == "reconnect":
+                        ssh_transport.close_session_pair(cached.get("sock"), cached_transport)
+                    else:
+                        reuse_count = int(cached.get("reuse_count") or 0) + 1
+                        cached["reuse_count"] = reuse_count
+                        if cached.get("auth_method"):
+                            probe_meta["auth_method"] = cached["auth_method"]
+                        probe_meta["session_reused"] = True
+                        probe_meta["session_reuse_count"] = reuse_count
+                        if outcome in ("ok", "keep"):
+                            self._checkin_session(ident, cached, expected_generation=generation)
+                        else:
+                            ssh_transport.close_session_pair(cached.get("sock"), cached_transport)
+                        reused_handled = True
+
+            if not reused_handled:
+                sock_cm = socket.create_connection((ip, port), timeout=8)
+                sock = sock_cm.__enter__()
+                keep_open = False
+                transport = None
+                transport_cm = None
+                try:
+                    transport_cm = paramiko.Transport(sock)
+                    transport = transport_cm.__enter__()
                     ssh_auth.start_ssh_client(transport)
                     actual = transport.get_remote_server_key()
                     if known is None:
@@ -1577,25 +1178,66 @@ class Monitor:
                         if not transport.is_authenticated():
                             status, pause = "连接失败：需要额外认证", False
                         else:
+                            ssh_transport.enable_keepalive(transport)
                             probe_meta["auth_method"] = auth_method
+                            probe_meta["session_reused"] = False
+                            probe_meta["session_reuse_count"] = 0
                             if probe_row is not None and not probe_row.get("exclusive"):
-                                if auth_method == "publickey":
+                                if probe_row.get("auto_push_ssh_key") and probe_row.get("ssh_key_path"):
+                                    try:
+                                        push_res = ssh_keys.push_key_on_transport(
+                                            transport,
+                                            user,
+                                            probe_row["ssh_key_path"],
+                                            elevation=probe_row,
+                                        )
+                                        probe_meta["auto_push_done"] = True
+                                        probe_meta["ssh_key_rejected"] = False
+                                        if push_res.get("added"):
+                                            probe_meta["key_status_note"] = "首次密码登录成功，已自动将对应公钥追加至远端（后续将优先免密登录）"
+                                        else:
+                                            probe_meta["key_status_note"] = "远端已存在该公钥，后续将优先免密登录"
+                                    except Exception as push_exc:
+                                        probe_meta["auto_push_done"] = True
+                                        probe_meta["ssh_key_rejected"] = True
+                                        probe_meta["key_status_note"] = (
+                                            f"首次密码登录成功，但自动推送公钥失败（已暂用密码登录，可右键「管理 / 推送公钥…」重试）：{push_exc}"
+                                        )
+                                elif auth_method == "publickey":
                                     probe_meta["ssh_key_rejected"] = False
                                     probe_meta["key_status_note"] = ""
                                 elif probe_row.get("ssh_key_rejected") and not was_key_rejected:
                                     probe_meta["ssh_key_rejected"] = True
                                     probe_meta["key_status_note"] = (
-                                        "远端未接受所选私钥（可能尚未推送或 sshd 禁止公钥登录），已回退密码登录"
+                                        "远端未接受所选私钥（可能尚未推送或 sshd 禁止公钥登录），已回退密码登录；可右键「管理 / 推送公钥…」处理"
                                     )
+                            outcome = collect_on(transport, reused=False)
+                            if (
+                                use_pool
+                                and outcome in ("ok", "keep")
+                                and not probe_meta.get("auto_push_done")
+                                and ssh_transport.is_transport_usable(transport)
+                            ):
+                                session = {
+                                    "sock": sock,
+                                    "transport": transport,
+                                    "auth_sig": auth_sig,
+                                    "auth_method": auth_method,
+                                    "reuse_count": 0,
+                                }
+                                self._checkin_session(ident, session, expected_generation=generation)
+                                keep_open = True
+                finally:
+                    if not keep_open:
+                        if transport_cm is not None:
                             try:
-                                resources = npu.collect(transport, elevation=probe_row)
-                                resource_status = resources["warning"] or f"采集成功 · {len(resources['devices'])} 个设备单元 · {len(resources['processes'])} 条占用记录"
-                            except npu.SudoError as exc:
-                                resource_status = f"NPU 采集权限不足（SSH 已连接）：{exc}"
-                            except TimeoutError as exc:
-                                resource_status = f"NPU 采集超时（SSH 已连接）：{exc}"
-                            except Exception as exc:
-                                resource_status = f"NPU 采集失败（SSH 已连接）：{exc}"
+                                transport_cm.__exit__(None, None, None)
+                            except Exception:
+                                ssh_transport.close_session_pair(None, transport)
+                        try:
+                            sock_cm.__exit__(None, None, None)
+                        except Exception:
+                            ssh_transport.close_session_pair(sock, None)
         except paramiko.BadAuthenticationType as exc:
             status, pause = "认证失败：服务器不支持密码登录，允许方式 " + ", ".join(exc.allowed_types), False
         except paramiko.AuthenticationException as exc:
@@ -1657,6 +1299,10 @@ class Monitor:
                     row["key_status_note"] = probe_meta["key_status_note"]
                 if "auth_method" in probe_meta:
                     row["last_auth_method"] = probe_meta["auth_method"]
+                if "session_reused" in probe_meta:
+                    row["session_reused"] = bool(probe_meta["session_reused"])
+                if "session_reuse_count" in probe_meta:
+                    row["session_reuse_count"] = int(probe_meta["session_reuse_count"] or 0)
             if row.get("proc_password_failed", False) != row["proc_password_blocked"].is_set():
                 row["proc_password_failed"] = row["proc_password_blocked"].is_set()
                 meta_persisted = True
@@ -1695,6 +1341,8 @@ class Monitor:
             else:
                 display_status = "已暂停" if pause else "准备连接"
             row["paused"] = pause
+            if pause:
+                self._close_session(ident)
             if previous != (row["failures"], row["paused"]):
                 self.persist()
             row["connection_status"] = status
@@ -1743,7 +1391,31 @@ class Monitor:
         self.root.after(200, self.tick)
 
 
+def run_smoke_test():
+    """Verify packaged runtime: Tk/ttk, cryptography/paramiko, and local credential encryption."""
+    probe = b"monitor-smoke-test"
+    assert storage.protect(storage.protect(probe), decrypt=True) == probe
+    orig_load = storage.load
+    orig_load_groups = storage.load_groups
+    storage.load = lambda *a, **kw: []
+    storage.load_groups = lambda *a, **kw: {"groups": [], "active_group": storage.ALL_GROUP}
+    window = tk.Tk()
+    window.withdraw()
+    try:
+        app = Monitor(window)
+        window.update_idletasks()
+        assert app.table is not None
+        assert app.process_panes is not None
+    finally:
+        window.destroy()
+        storage.load = orig_load
+        storage.load_groups = orig_load_groups
+
+
 if __name__ == "__main__":
+    if "--smoke-test" in sys.argv[1:]:
+        run_smoke_test()
+        sys.exit(0)
     mutex_handle = acquire_single_instance_lock()
     if mutex_handle is False:
         temp_root = tk.Tk()
@@ -1758,11 +1430,6 @@ if __name__ == "__main__":
         try:
             window = tk.Tk()
             Monitor(window)
-            if "--smoke-test" in __import__("sys").argv:
-                window.update_idletasks()
-                window.destroy()
-                print("GUI_READY")
-            else:
-                window.mainloop()
+            window.mainloop()
         finally:
             release_single_instance_lock(mutex_handle)

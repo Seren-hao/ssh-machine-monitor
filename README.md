@@ -1,9 +1,23 @@
-# Ascend 机器监控 · macOS ARM64 监控版
+# Ascend 机器监控 · macOS 源码版 v0.11.3
 
-基于主仓库 main 提交 b5ee039（v0.11.1）移植。下载发布页的 macOS-arm64.zip，解压后将 AscendMonitor.app 拖到“应用程序”。适用于 Apple Silicon，已做本地签名，未经 Apple 公证，系统安全策略可能限制首次运行。
+基于 main 的 733738c，适用于 Apple Silicon。此分支沿用 v0.11.1 的配置目录和 macOS 钥匙串。旧版已发布的 ZIP 不包含本次改动。
 
-点击“添加机器”，填写 SSH 地址、端口、用户和密码，按需选择已授权私钥。核实主机指纹后开始采集。支持多分组、排序、单次重连、NPU 概览、进程归属及工作目录诊断。右键操作选中机器，Command+A 全选。仅监控当前分组。
+## 启动
 
-连接信息保存在 ~/Library/Application Support/AscendMonitor，密码加密密钥由登录钥匙串管理。首次使用需重新添加机器。该版本不提供远程凭据管理、独占锁定、批量进程控制、缓存清理、广播或 PowerShell 入口。
+使用带 Tk 的 Python 3.13，在项目目录运行：
 
-构建和测试步骤见 .github/workflows/mac.yml。
+    python3 -m venv .venv
+    source .venv/bin/activate
+    python -m pip install -r requirements.txt
+    python monitor.pyw
+
+## 功能
+
+- 多组机器、列排序、单次重连和持久 SSH 连接。当前分组定期刷新，支持查看 NPU 状态、进程归属、工作目录和可调整高度的详情面板。
+- 右键可打开 macOS 终端，查看连接诊断、管理公钥和执行批量操作。只允许移除与本机可用私钥匹配的公钥。
+- 批量操作支持 wall 通知、释放 host 文件页缓存、停止选中的机器上的 NPU 任务。停止任务可能一并停止关联启动器和子进程，确认前请核对任务归属。
+- 本分支不提供独占锁定、会话驱逐、解锁及定时恢复。
+
+## 验证
+
+执行 python -m unittest discover -v 和 python monitor.pyw --smoke-test。推送仅运行 macOS 测试，不自动打包或发布。

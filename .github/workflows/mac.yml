@@ -2,6 +2,7 @@ name: Apple Silicon monitor
 on:
   push:
     branches: [macos/monitor-0.11.1]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -29,6 +30,7 @@ jobs:
           security default-keychain -d user -s "$vault"
           python -m unittest discover -v
       - name: Build and verify
+        if: github.event_name == 'workflow_dispatch'
         run: |
           python -m PyInstaller --windowed --onedir --target-arch arm64 --name AscendMonitor --osx-bundle-identifier com.serenhao.AscendMonitor --collect-all keyring monitor.pyw
           app=dist/AscendMonitor.app
@@ -38,36 +40,11 @@ jobs:
           codesign --force --deep --sign - "$app"
           codesign --verify --deep --strict "$app"
           python -c "import subprocess; subprocess.run(['$exe','--smoke-test'],check=True,timeout=60)"
-          ditto -c -k --sequesterRsrc --keepParent "$app" AscendMonitor-v0.11.1-macOS-arm64.zip
-          shasum -a 256 AscendMonitor-v0.11.1-macOS-arm64.zip
+          ditto -c -k --sequesterRsrc --keepParent "$app" AscendMonitor-v0.11.3-macOS-arm64.zip
+          shasum -a 256 AscendMonitor-v0.11.3-macOS-arm64.zip
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
         with:
           name: mac-arm64
-          path: AscendMonitor-v0.11.1-macOS-arm64.zip
+          path: AscendMonitor-v0.11.3-macOS-arm64.zip
           if-no-files-found: error
-
-  publish:
-    needs: package
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: mac-arm64
-      - name: Publish verified Apple Silicon app
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          zip=AscendMonitor-v0.11.1-macOS-arm64.zip
-          unzip -tq "$zip"
-          sha256sum "$zip" > "$zip.sha256"
-          cat > notes.txt <<'END'
-          基于 main 的 b5ee039，面向 Apple Silicon 的 macOS 监控版。下载 ZIP，解压后将 AscendMonitor.app 拖到应用程序。使用 macOS 钥匙串保护密码，首次使用需要添加机器。
-
-          支持多分组、排序、单次重连、SSH 密码或已授权私钥登录、NPU 概览、进程归属及工作目录诊断。此版不含独占锁定、远程公钥管理、批量结束进程、缓存清理、广播和 PowerShell。
-
-          通过 ARM64 架构、离线测试和启动验证。采用 ad hoc 签名，未经 Apple 公证，macOS 可能限制首次打开。未在真实蓝区机器上验证。
-          END
-          gh release create v0.11.1-macos-arm64 "$zip" "$zip.sha256" --target "$GITHUB_SHA" --latest=false --title 'v0.11.1 · macOS ARM64 监控版' --notes-file notes.txt

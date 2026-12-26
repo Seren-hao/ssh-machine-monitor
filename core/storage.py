@@ -96,6 +96,10 @@ def config_path():
     return Path(os.environ["LOCALAPPDATA"]) / "MachineMonitor" / "machines.json"
 
 
+def app_data_dir():
+    return config_path().parent
+
+
 def groups_config_path():
     return config_path().with_name("groups.json")
 
